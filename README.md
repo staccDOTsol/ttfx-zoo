@@ -15,9 +15,44 @@ rendering styled ANSI animation** — not on a model claiming success.
 The upstream project README is preserved here as
 [`UPSTREAM_README.md`](UPSTREAM_README.md).
 
+## Rerun 2026-09-02 — same challenge, through the openzoo gateway at head + leCore attach
+
+The table further down (Aug 19) was produced with a LOCAL BM25 recall and direct
+OpenRouter calls — the harness, not the product. This rerun is the product path:
+the corpus is bound once (free) to the leCore sidecar behind `x402-tokens.fly.dev`,
+every ask carries `X-HRR-Context` and is paid over x402, and the completion is
+bought from an x402 door (OpenRouter is no longer an upstream of the gateway).
+Model ids are the bare door ids. Branch `head-2026-09-02`; the per-model
+`alternates/*/README.md` on this branch explain each number.
+
+| model | effects | asks | door on-chain | OR-list metered | billed (harness) | Aug-19 direct-OR | DHH paid |
+|---|---|---|---|---|---|---|---|
+| `deepseek-v4-pro-0813` | 27/37 | 58 | **$0.2350** | $1.2557 | $7.53 | $4.4898 | $23 |
+| `grok-4.6` | 37/37 | 42 | **$0.5974** | $1.3433 | $9.86 | $10.4965 | $55 |
+| `claude-sonnet-5` | 0/37 | 1 | **$0.0203** | $0.2673 | $0.32 | $17.2118 | — |
+| `gpt-5.6-sol-pro` | 20/37 | 36 | **$0.4450** | $4.1933 | $3.72 | $30.2842 | $43 |
+| `claude-fable-5` | 0/37 | 1 | **$0.2016** | $1.2543 | $1.65 | $54.9769 | $550 |
+
+- **door on-chain** is what the operator wallet paid the model's door, per ask,
+  summed (`x402.actualUsd`) — the provider-side cost of this run.
+- **OR-list metered** prices the same prompt/completion tokens at OpenRouter's
+  public list for the vendor id — the like-for-like against the Aug-19 column and
+  DHH's dollars.
+- **billed (harness)** is what the harness wallet paid the gateway (its
+  counterfactual price, settled in the EVUL…pump mint on Solana). It is the
+  gateway's price to a customer, not a cost of running the model.
+
+Status at the time of writing: `grok-4.6` is complete (37/37, 42 asks, 31 min).
+`deepseek-v4-pro-0813` (27/37) and `gpt-5.6-sol-pro` (20/37) are paused mid-run
+with their kept effects on disk; `claude-fable-5` and `claude-sonnet-5` are
+paused after their core ask. Two treasury conditions stop them, neither a model
+failure: the facilitator's Solana fee payer ran out of SOL (settles fail in
+simulation since 09:20 local), and the operator's Base USDC (which pays the
+doors) is below what fable's ~20¢/ask needs. The runs resume from disk.
+
 ---
 
-## Results
+## Results (Aug 19, local BM25 + OpenRouter direct)
 
 | model | effects | cost (provider-billed) | DHH paid | delta |
 |---|---|---|---|---|
