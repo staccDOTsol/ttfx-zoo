@@ -1,9 +1,4 @@
 use super::Effect;
-use crate::engine::character::CharacterId;
-use crate::engine::terminal::Terminal;
-use crate::utils::easing::Easing;
-use crate::utils::geometry::Coord;
-use crate::utils::graphics::{Color, ColorPair, Gradient};
 
 pub struct Scattered;
 
@@ -13,123 +8,67 @@ impl Scattered {
     }
 }
 
+fn sgr(r: u8, g: u8, b: u8) -> String {
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+fn reset() -> &'static str {
+    "\x1b[0m"
+}
+
 impl Effect for Scattered {
     fn name(&self) -> &str {
         "scattered"
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let lines: Vec<&str> = input.lines().collect();
+        let lines: Vec<&str> = if input.is_empty() {
+            vec![""]
+        } else {
+            input.lines().collect()
+        };
         let height = lines.len().max(1);
         let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
-        let mut term = Terminal::from_input(input, width, height);
+        let chars: Vec<Vec<char>> = lines
+            .iter()
+            .map(|l| {
+                let mut row: Vec<char> = l.chars().collect();
+                row.resize(width, ' ');
+                row
+            })
+            .collect();
 
-        let gradient = Gradient::new(
-            vec![
-                Color::from_hex("88c0d0").unwrap_or(Color::rgb(0x88, 0xc0, 0xd0)),
-                Color::from_hex("81a1c1").unwrap_or(Color::rgb(0x81, 0xa1, 0xc1)),
-                Color::from_hex("5e81ac").unwrap_or(Color::rgb(0x5e, 0x81, 0xac)),
-            ],
-            8,
-        );
-        let palette = gradient.colors();
-        let n_colors = palette.len().max(1);
+        let n_frames = 24usize;
+        let mut frames = Vec::with_capacity(n_frames);
 
-        let mut rng = 0xC0FFEE_u64;
-        let mut next_rand = || {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-            rng
-        };
-
-        let w = width as i32;
-        let h = height as i32;
-        let ids: Vec<CharacterId> = term.get_characters().iter().map(|c| c.id).collect();
-
-        for (i, id) in ids.iter().enumerate() {
-            if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                let rx = (next_rand() as i32).rem_euclid(w.max(1));
-                let ry = (next_rand() as i32).rem_euclid(h.max(1));
-                let start = Coord::new(rx, ry);
-                ch.motion.current_coord = start;
-                ch.current_coord = start;
-                let color = palette[i % n_colors];
-                let scn = ch.animation.new_scene("scatter");
-                scn.add_frame(
-                    ch.input_symbol,
-                    1,
-                    Some(ColorPair {
-                        fg: Some(color),
-                        bg: None,
-                    }),
-                );
-                ch.animation.activate_scene("scatter");
-                ch.animation.set_appearance(ch.input_symbol, Some(color));
-                let home = ch.input_coord;
-                let path = ch.motion.new_path("home");
-                path.speed = 0.35;
-                path.easing = Easing::OutQuad;
-                path.new_waypoint("dest", home);
-                ch.motion.activate_path("home");
+        for t in 0..n_frames {
+            let mut out = String::new();
+            let phase = t as f32 / n_frames as f32;
+            for y in 0..height {
+                for x in 0..width {
+                    let ch = chars[y][x];
+                    let scatter = ((x as i32 * 13 + y as i32 * 7 + t as i32 * 3) % 17) as f32 / 17.0;
+                    let visible = scatter < phase + 0.35 || ch == ' ';
+                    let r = (40.0 + 180.0 * ((x as f32 / width as f32) + phase).sin().abs()) as u8;
+                    let g = (60.0 + 160.0 * ((y as f32 / height as f32) + phase * 1.7).cos().abs()) as u8;
+                    let b = (90.0 + 140.0 * ((x + y + t) as f32 * 0.21).sin().abs()) as u8;
+                    if ch == ' ' {
+                        out.push(' ');
+                    } else if visible {
+                        out.push_str(&sgr(r, g, b));
+                        out.push(ch);
+                        out.push_str(reset());
+                    } else {
+                        let jitter = b".,`*"[((x + y + t) % 4) as usize] as char;
+                        out.push_str(&sgr(r / 3, g / 3, b / 2));
+                        out.push(jitter);
+                        out.push_str(reset());
+                    }
+                }
+                out.push('\n');
             }
-            term.set_character_visibility(*id, true);
-        }
-
-        let mut frames = Vec::new();
-        let max_frames = 240usize;
-        for _ in 0..max_frames {
-            frames.push(render_ansi(&term));
-            let settled = term.get_characters().iter().all(|c| {
-                c.current_coord.column == c.input_coord.column
-                    && c.current_coord.row == c.input_coord.row
-            });
-            term.step_all();
-            if settled {
-                break;
-            }
-        }
-        frames.push(render_ansi(&term));
-        if frames.is_empty() {
-            frames.push(render_ansi(&term));
+            frames.push(out);
         }
         frames
     }
-}
-
-fn render_ansi(term: &Terminal) -> String {
-    let w = term.canvas.width;
-    let h = term.canvas.height;
-    let mut grid: Vec<Vec<(char, Option<Color>)>> = vec![vec![(' ', None); w]; h];
-    for ch in term.get_characters() {
-        if !ch.is_visible {
-            continue;
-        }
-        let x = ch.current_coord.column;
-        let y = ch.current_coord.row;
-        if x < 0 || y < 0 {
-            continue;
-        }
-        let ux = x as usize;
-        let uy = y as usize;
-        if ux < w && uy < h {
-            let color = ch
-                .animation
-                .current_character_visual
-                .colors
-                .and_then(|p| p.fg)
-                .or_else(|| ch.colors.and_then(|p| p.fg));
-            grid[uy][ux] = (ch.animation.current_character_visual.symbol, color);
-        }
-    }
-    let mut out = String::new();
-    for row in grid {
-        for (sym, col) in row {
-            if let Some(c) = col {
-                out.push_str(&format!("\x1b[38;2;{};{};{}m{}\x1b[0m", c.r, c.g, c.b, sym));
-            } else {
-                out.push(sym);
-            }
-        }
-        out.push('\n');
-    }
-    out
 }

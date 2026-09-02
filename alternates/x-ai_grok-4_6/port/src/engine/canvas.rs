@@ -1,77 +1,75 @@
 use crate::utils::geometry::Coord;
-use crate::utils::graphics::ColorPair;
-
-#[derive(Clone, Debug, Default)]
-pub struct Cell {
-    pub symbol: char,
-    pub colors: Option<ColorPair>,
-    pub visible: bool,
-}
 
 #[derive(Clone, Debug)]
 pub struct Canvas {
-    pub width: usize,
-    pub height: usize,
-    cells: Vec<Cell>,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub left: i32,
+    pub text_top: i32,
+    pub text_right: i32,
+    pub text_bottom: i32,
+    pub text_left: i32,
 }
 
 impl Canvas {
-    pub fn new(width: usize, height: usize) -> Self {
-        let n = width.saturating_mul(height);
+    pub fn new(width: usize, height: usize, text_w: usize, text_h: usize) -> Self {
+        let w = width.max(1) as i32;
+        let h = height.max(1) as i32;
+        let tw = text_w.max(1) as i32;
+        let th = text_h.max(1) as i32;
         Self {
-            width,
-            height,
-            cells: vec![Cell::default(); n],
+            top: h,
+            right: w,
+            bottom: 1,
+            left: 1,
+            text_top: th,
+            text_right: tw,
+            text_bottom: 1,
+            text_left: 1,
         }
     }
 
-    fn index(&self, x: usize, y: usize) -> Option<usize> {
-        if x < self.width && y < self.height {
-            Some(y * self.width + x)
+    pub fn coord_is_in_canvas(&self, coord: Coord) -> bool {
+        coord.column >= self.left
+            && coord.column <= self.right
+            && coord.row >= self.bottom
+            && coord.row <= self.top
+    }
+
+    pub fn coord_is_in_text(&self, coord: Coord) -> bool {
+        coord.column >= self.text_left
+            && coord.column <= self.text_right
+            && coord.row >= self.text_bottom
+            && coord.row <= self.text_top
+    }
+
+    pub fn random_column(&self, within_text_boundary: bool) -> i32 {
+        if within_text_boundary {
+            self.text_left
         } else {
-            None
+            self.left
         }
     }
 
-    pub fn get(&self, coord: Coord) -> Option<&Cell> {
-        let x = coord.column as usize;
-        let y = coord.row as usize;
-        self.index(x, y).map(|i| &self.cells[i])
-    }
-
-    pub fn get_mut(&mut self, coord: Coord) -> Option<&mut Cell> {
-        let x = coord.column as usize;
-        let y = coord.row as usize;
-        self.index(x, y).map(|i| &mut self.cells[i])
-    }
-
-    pub fn set_symbol(&mut self, coord: Coord, symbol: char) {
-        if let Some(cell) = self.get_mut(coord) {
-            cell.symbol = symbol;
-            cell.visible = true;
+    pub fn random_row(&self, within_text_boundary: bool) -> i32 {
+        if within_text_boundary {
+            self.text_bottom
+        } else {
+            self.bottom
         }
     }
 
-    pub fn fill(&mut self, symbol: char) {
-        for cell in &mut self.cells {
-            cell.symbol = symbol;
-            cell.visible = true;
+    pub fn random_coord(&self, outside_scope: bool, within_text_boundary: bool) -> Coord {
+        if outside_scope {
+            return Coord {
+                column: self.left - 1,
+                row: self.bottom,
+            };
         }
-    }
-
-    pub fn render(&self) -> String {
-        let mut out = String::with_capacity(self.width * self.height + self.height);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let c = &self.cells[y * self.width + x];
-                if c.visible && c.symbol != '\0' {
-                    out.push(c.symbol);
-                } else {
-                    out.push(' ');
-                }
-            }
-            out.push('\n');
+        Coord {
+            column: self.random_column(within_text_boundary),
+            row: self.random_row(within_text_boundary),
         }
-        out
     }
 }

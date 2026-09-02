@@ -1,28 +1,75 @@
 use super::Effect;
-use crate::engine::character::CharacterId;
-use crate::engine::terminal::Terminal;
-use crate::utils::graphics::{Color, ColorPair, Gradient};
+use crate::engine::terminal::{Terminal, TerminalConfig};
+use crate::utils::geometry::Coord;
+use crate::utils::graphics::{Color, ColorPair};
 
-pub struct Highlight {
-    highlight_color: Color,
-    final_color: Color,
-    sweep_steps: usize,
-}
+pub struct Highlight;
 
 impl Highlight {
     pub fn new() -> Self {
-        Self {
-            highlight_color: Color::from_hex("ffff00").unwrap_or(Color::rgb(255, 255, 0)),
-            final_color: Color::from_hex("ffffff").unwrap_or(Color::rgb(255, 255, 255)),
-            sweep_steps: 8,
-        }
+        Self
     }
 }
 
-impl Default for Highlight {
-    fn default() -> Self {
-        Self::new()
+fn sgr_fg(c: Color) -> String {
+    let rgb = c.rgb;
+    let r = ((rgb >> 16) & 0xff) as u8;
+    let g = ((rgb >> 8) & 0xff) as u8;
+    let b = (rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+fn sgr_bg(c: Color) -> String {
+    let rgb = c.rgb;
+    let r = ((rgb >> 16) & 0xff) as u8;
+    let g = ((rgb >> 8) & 0xff) as u8;
+    let b = (rgb & 0xff) as u8;
+    format!("\x1b[48;2;{r};{g};{b}m")
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a.rgb >> 16) & 0xff) as f32;
+    let ag = ((a.rgb >> 8) & 0xff) as f32;
+    let ab = (a.rgb & 0xff) as f32;
+    let br = ((b.rgb >> 16) & 0xff) as f32;
+    let bg = ((b.rgb >> 8) & 0xff) as f32;
+    let bb = (b.rgb & 0xff) as f32;
+    let r = (ar + (br - ar) * t) as u32;
+    let g = (ag + (bg - ag) * t) as u32;
+    let bl = (ab + (bb - ab) * t) as u32;
+    Color::new((r << 16) | (g << 8) | bl)
+}
+
+fn render_grid(
+    width: i32,
+    height: i32,
+    cells: &[(Coord, String, ColorPair)],
+) -> String {
+    let mut grid: Vec<Vec<(String, ColorPair)>> =
+        vec![vec![(String::from(" "), ColorPair::default()); width.max(1) as usize]; height.max(1) as usize];
+    for (coord, sym, colors) in cells {
+        let c = (coord.column - 1) as usize;
+        let r = (coord.row - 1) as usize;
+        if r < grid.len() && c < grid[0].len() {
+            grid[r][c] = (sym.clone(), *colors);
+        }
     }
+    let mut out = String::new();
+    for row in &grid {
+        for (sym, colors) in row {
+            if let Some(bg) = colors.bg {
+                out.push_str(&sgr_bg(bg));
+            }
+            if let Some(fg) = colors.fg {
+                out.push_str(&sgr_fg(fg));
+            }
+            out.push_str(sym);
+            out.push_str("\x1b[0m");
+        }
+        out.push('\n');
+    }
+    out
 }
 
 impl Effect for Highlight {
@@ -31,117 +78,103 @@ impl Effect for Highlight {
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let width = input
-            .lines()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let height = input.lines().count().max(1);
-        let mut term = Terminal::from_input(input, width, height);
-
-        let highlight_grad = Gradient::new(
-            vec![
-                Color::rgb(40, 40, 40),
-                self.highlight_color,
-                self.final_color,
-            ],
-            self.sweep_steps,
-        );
-        let grad_colors = highlight_grad.colors();
-
-        let ids: Vec<CharacterId> = term.get_characters().iter().map(|c| c.id).collect();
-        for id in &ids {
-            term.set_character_visibility(*id, true);
+        let term = Terminal::new(input, TerminalConfig::default());
+        let chars: Vec<_> = term.get_characters().to_vec();
+        if chars.is_empty() {
+            return vec!["\x1b[38;2;255;255;255m \x1b[0m\n".to_string()];
         }
 
-        for ch in term.get_characters_mut() {
-            let scn = ch.animation.new_scene("highlight");
-            for c in &grad_colors {
-                scn.add_frame(
-                    ch.input_symbol,
-                    2,
-                    Some(ColorPair {
-                        fg: Some(*c),
-                        bg: None,
-                    }),
-                );
-            }
-            scn.add_frame(
-                ch.input_symbol,
-                4,
-                Some(ColorPair {
-                    fg: Some(self.final_color),
-                    bg: None,
-                }),
-            );
+        let width = term.canvas.right.max(term.canvas.text_right).max(1);
+        let height = term.canvas.top.max(term.canvas.text_top).max(1);
+
+        let base_fg = Color::from_hex("aaaaaa");
+        let hi_fg = Color::from_hex("ffffff");
+        let hi_bg = Color::from_hex("3b4252");
+        let trail_bg = Color::from_hex("2e3440");
+
+        let mut by_row: Vec<Vec<usize>> = vec![Vec::new(); height as usize];
+        for (i, ch) in chars.iter().enumerate() {
+            let r = (ch.input_coord.row - 1).clamp(0, height - 1) as usize;
+            by_row[r].push(i);
+        }
+        for row in &mut by_row {
+            row.sort_by_key(|&i| chars[i].input_coord.column);
         }
 
         let mut frames = Vec::new();
-        let n = ids.len();
-        if n == 0 {
-            return vec![term.get_formatted_output_string()];
+        let mut revealed: Vec<bool> = vec![false; chars.len()];
+
+        let sweep_hold = 3usize;
+        for row in &by_row {
+            if row.is_empty() {
+                continue;
+            }
+            for sweep in 0..row.len() {
+                for _ in 0..sweep_hold {
+                    let mut cells = Vec::new();
+                    for (i, ch) in chars.iter().enumerate() {
+                        let mut pair = ColorPair::fg(base_fg);
+                        let mut sym = ch.input_symbol.clone();
+                        if revealed[i] {
+                            pair = ColorPair {
+                                fg: Some(hi_fg),
+                                bg: Some(trail_bg),
+                            };
+                        }
+                        cells.push((ch.input_coord, sym, pair));
+                    }
+                    let focus = row[sweep];
+                    let ch = &chars[focus];
+                    cells.retain(|(c, _, _)| *c != ch.input_coord);
+                    cells.push((
+                        ch.input_coord,
+                        ch.input_symbol.clone(),
+                        ColorPair {
+                            fg: Some(hi_fg),
+                            bg: Some(hi_bg),
+                        },
+                    ));
+                    // trailing glow on previous chars in the row
+                    for k in 0..sweep {
+                        let idx = row[k];
+                        let t = (k as f32) / (sweep as f32).max(1.0);
+                        let bg = lerp_color(hi_bg, trail_bg, t);
+                        let chp = &chars[idx];
+                        cells.retain(|(c, _, _)| *c != chp.input_coord);
+                        cells.push((
+                            chp.input_coord,
+                            chp.input_symbol.clone(),
+                            ColorPair {
+                                fg: Some(hi_fg),
+                                bg: Some(bg),
+                            },
+                        ));
+                    }
+                    frames.push(render_grid(width, height, &cells));
+                }
+                revealed[row[sweep]] = true;
+            }
         }
 
-        let mut activated = vec![false; n];
-        let mut lead: i32 = -2;
-        let total_ticks = (n as i32) + (grad_colors.len() as i32 * 3) + 6;
-
-        for _ in 0..total_ticks {
-            lead += 1;
-            for (i, id) in ids.iter().enumerate() {
-                if (i as i32) <= lead && !activated[i] {
-                    if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                        ch.animation.activate_scene("highlight");
-                    }
-                    activated[i] = true;
-                }
-            }
-            term.step_all();
-            frames.push(render_ansi(&term));
+        // hold final highlighted text
+        let mut cells = Vec::new();
+        for ch in &chars {
+            cells.push((
+                ch.input_coord,
+                ch.input_symbol.clone(),
+                ColorPair {
+                    fg: Some(hi_fg),
+                    bg: Some(trail_bg),
+                },
+            ));
+        }
+        let last = render_grid(width, height, &cells);
+        for _ in 0..8 {
+            frames.push(last.clone());
+        }
+        if frames.is_empty() {
+            frames.push(last);
         }
         frames
     }
-}
-
-fn render_ansi(term: &Terminal) -> String {
-    let w = term.canvas.width;
-    let h = term.canvas.height;
-    let mut grid: Vec<Vec<(char, Option<ColorPair>)>> =
-        vec![vec![(' ', None); w]; h];
-    for ch in term.get_characters() {
-        if !ch.is_visible {
-            continue;
-        }
-        let x = ch.current_coord.column;
-        let y = ch.current_coord.row;
-        if x >= 0 && y >= 0 {
-            let ux = x as usize;
-            let uy = y as usize;
-            if ux < w && uy < h {
-                let vis = &ch.animation.current_character_visual;
-                let colors = vis.colors.or(ch.colors);
-                grid[uy][ux] = (vis.symbol, colors);
-            }
-        }
-    }
-    let mut out = String::new();
-    for row in grid {
-        for (sym, colors) in row {
-            if let Some(cp) = colors {
-                if let Some(fg) = cp.fg {
-                    out.push_str(&format!("\x1b[38;2;{};{};{}m", fg.r, fg.g, fg.b));
-                }
-                if let Some(bg) = cp.bg {
-                    out.push_str(&format!("\x1b[48;2;{};{};{}m", bg.r, bg.g, bg.b));
-                }
-                out.push(sym);
-                out.push_str("\x1b[0m");
-            } else {
-                out.push(sym);
-            }
-        }
-        out.push('\n');
-    }
-    out
 }

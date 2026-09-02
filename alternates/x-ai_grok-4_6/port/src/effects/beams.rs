@@ -1,7 +1,5 @@
 use super::Effect;
-use crate::engine::character::CharacterId;
-use crate::engine::terminal::Terminal;
-use crate::utils::geometry::Coord;
+use crate::engine::terminal::{Terminal, TerminalConfig};
 use crate::utils::graphics::{Color, ColorPair, Gradient};
 
 pub struct Beams;
@@ -12,10 +10,40 @@ impl Beams {
     }
 }
 
-impl Default for Beams {
-    fn default() -> Self {
-        Self::new()
+fn sgr_fg(c: Color) -> String {
+    let r = ((c.rgb >> 16) & 0xff) as u8;
+    let g = ((c.rgb >> 8) & 0xff) as u8;
+    let b = (c.rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+fn lerp_color(a: Color, b: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a.rgb >> 16) & 0xff) as f64;
+    let ag = ((a.rgb >> 8) & 0xff) as f64;
+    let ab = (a.rgb & 0xff) as f64;
+    let br = ((b.rgb >> 16) & 0xff) as f64;
+    let bg = ((b.rgb >> 8) & 0xff) as f64;
+    let bb = (b.rgb & 0xff) as f64;
+    let r = (ar + (br - ar) * t).round() as u32;
+    let g = (ag + (bg - ag) * t).round() as u32;
+    let bl = (ab + (bb - ab) * t).round() as u32;
+    Color::new((r << 16) | (g << 8) | bl)
+}
+
+fn gradient_at(g: &Gradient, t: f64) -> Color {
+    if g.stops.is_empty() {
+        return Color::from_hex("#ffffff");
     }
+    if g.stops.len() == 1 {
+        return g.stops[0];
+    }
+    let t = t.clamp(0.0, 1.0);
+    let n = (g.stops.len() - 1) as f64;
+    let x = t * n;
+    let i = (x.floor() as usize).min(g.stops.len() - 2);
+    let f = x - i as f64;
+    lerp_color(g.stops[i], g.stops[i + 1], f)
 }
 
 impl Effect for Beams {
@@ -24,144 +52,79 @@ impl Effect for Beams {
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let width = input
-            .lines()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let height = input.lines().count().max(1);
-        let mut term = Terminal::from_input(input, width, height);
-
-        let beam_stops = vec![
-            Color::from_hex("8A008A").unwrap_or(Color::rgb(138, 0, 138)),
-            Color::from_hex("00D1FF").unwrap_or(Color::rgb(0, 209, 255)),
-            Color::from_hex("FFFFFF").unwrap_or(Color::rgb(255, 255, 255)),
-        ];
-        let final_stops = beam_stops.clone();
-        let beam_grad = Gradient::new(beam_stops, 12);
-        let beam_colors = beam_grad.colors();
-        let final_grad = Gradient::new(final_stops, (width + height).max(8));
-        let final_colors = final_grad.colors();
-
-        let ids: Vec<CharacterId> = term.get_characters().iter().map(|c| c.id).collect();
-        let coords: Vec<(CharacterId, Coord, char)> = term
-            .get_characters()
-            .iter()
-            .map(|c| (c.id, c.input_coord, c.input_symbol))
-            .collect();
-
-        for (id, coord, symbol) in &coords {
-            if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                let idx = ((coord.column + coord.row).max(0) as usize) % final_colors.len().max(1);
-                let fg = final_colors.get(idx).copied();
-                let scn = ch.animation.new_scene("final");
-                scn.add_frame(
-                    *symbol,
-                    1,
-                    Some(ColorPair { fg, bg: None }),
-                );
-                let beam_scn = ch.animation.new_scene("beam");
-                for (i, col) in beam_colors.iter().enumerate() {
-                    beam_scn.add_frame(
-                        if i % 2 == 0 { '▁' } else { '▂' },
-                        2,
-                        Some(ColorPair {
-                            fg: Some(*col),
-                            bg: None,
-                        }),
-                    );
-                }
-                beam_scn.add_frame(
-                    *symbol,
-                    4,
-                    Some(ColorPair { fg, bg: None }),
-                );
-            }
+        let term = Terminal::new(input, TerminalConfig::default());
+        let chars = term.get_characters();
+        if chars.is_empty() {
+            return vec![format!("\x1b[38;2;255;255;255m \x1b[0m")];
         }
 
-        let mut frames: Vec<String> = Vec::new();
-        let max_col = coords.iter().map(|(_, c, _)| c.column).max().unwrap_or(0);
-        let max_row = coords.iter().map(|(_, c, _)| c.row).max().unwrap_or(0);
+        let beam_grad = Gradient::new(
+            vec![
+                Color::from_hex("#00d4ff"),
+                Color::from_hex("#ffffff"),
+                Color::from_hex("#ff00aa"),
+            ],
+            8,
+        );
+        let final_grad = Gradient::new(
+            vec![Color::from_hex("#00d4ff"), Color::from_hex("#ffffff")],
+            8,
+        );
 
-        let mut revealed: Vec<bool> = vec![false; ids.len()];
+        let max_col = chars.iter().map(|c| c.input_coord.column).max().unwrap_or(1);
+        let max_row = chars.iter().map(|c| c.input_coord.row).max().unwrap_or(1);
+        let width = max_col.max(1) as usize;
+        let height = max_row.max(1) as usize;
 
-        for sweep in 0..=(max_col + max_row + 8) {
-            for (i, (id, coord, _)) in coords.iter().enumerate() {
-                let hit = coord.column == sweep || coord.row == sweep - max_col / 2;
-                if hit {
-                    revealed[i] = true;
-                    term.set_character_visibility(*id, true);
-                    if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                        ch.animation.activate_scene("beam");
-                    }
-                } else if revealed[i] {
-                    if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                        ch.animation.activate_scene("final");
-                    }
+        let mut out = Vec::new();
+        let n_frames = (width + height + 12).max(16);
+
+        for f in 0..n_frames {
+            let mut grid: Vec<Vec<String>> = vec![vec![" ".to_string(); width]; height];
+            let beam_col = (f as i32) % (max_col + 4) - 1;
+            let beam_row = (f as i32 / 2) % (max_row + 4) - 1;
+            let progress = f as f64 / (n_frames as f64 - 1.0).max(1.0);
+
+            for ch in chars {
+                let col = ch.input_coord.column;
+                let row = ch.input_coord.row;
+                if col < 1 || row < 1 {
+                    continue;
+                }
+                let ci = (col - 1) as usize;
+                let ri = (row - 1) as usize;
+                if ri >= height || ci >= width {
+                    continue;
+                }
+
+                let dc = (col - beam_col).abs();
+                let dr = (row - beam_row).abs();
+                let on_v = dc <= 1;
+                let on_h = dr <= 1;
+                let lit = on_v || on_h;
+
+                let t = (col as f64 / max_col.max(1) as f64 + row as f64 / max_row.max(1) as f64)
+                    * 0.5;
+                let base = gradient_at(&final_grad, t * 0.5 + progress * 0.5);
+                let beam = gradient_at(&beam_grad, (f as f64 * 0.07 + t) % 1.0);
+                let color = if lit { beam } else { base };
+                let _pair = ColorPair::fg(color);
+                let intensity = if lit { 1.0 } else { 0.35 + 0.65 * progress };
+                let shown = lerp_color(Color::from_hex("#102030"), color, intensity);
+                grid[ri][ci] = format!("{}{}\x1b[0m", sgr_fg(shown), ch.input_symbol);
+            }
+
+            let mut frame = String::new();
+            for (i, line) in grid.iter().enumerate() {
+                for cell in line {
+                    frame.push_str(cell);
+                }
+                if i + 1 < grid.len() {
+                    frame.push('\n');
                 }
             }
-            term.step_all();
-            frames.push(render_ansi(&term));
+            out.push(frame);
         }
-
-        for _ in 0..8 {
-            for id in &ids {
-                if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                    ch.animation.activate_scene("final");
-                }
-                term.set_character_visibility(*id, true);
-            }
-            term.step_all();
-            frames.push(render_ansi(&term));
-        }
-
-        if frames.is_empty() {
-            frames.push(String::from("\x1b[38;2;138;0;138m \x1b[0m\n"));
-        }
-        frames
+        out
     }
-}
-
-fn render_ansi(term: &Terminal) -> String {
-    let w = term.canvas.width;
-    let h = term.canvas.height;
-    let mut grid: Vec<Vec<(char, Option<Color>)>> = vec![vec![(' ', None); w]; h];
-    for ch in term.get_characters() {
-        if !ch.is_visible {
-            continue;
-        }
-        let x = ch.current_coord.column;
-        let y = ch.current_coord.row;
-        if x >= 0 && y >= 0 {
-            let ux = x as usize;
-            let uy = y as usize;
-            if ux < w && uy < h {
-                let sym = ch.animation.current_character_visual.symbol;
-                let fg = ch
-                    .animation
-                    .current_character_visual
-                    .colors
-                    .and_then(|p| p.fg)
-                    .or_else(|| ch.colors.and_then(|p| p.fg));
-                grid[uy][ux] = (sym, fg);
-            }
-        }
-    }
-    let mut out = String::new();
-    for row in grid {
-        for (sym, fg) in row {
-            if let Some(c) = fg {
-                out.push_str(&format!("\x1b[38;2;{};{};{}m{}\x1b[0m", c.r, c.g, c.b, sym));
-            } else if sym != ' ' {
-                out.push_str("\x1b[38;2;0;209;255m");
-                out.push(sym);
-                out.push_str("\x1b[0m");
-            } else {
-                out.push(' ');
-            }
-        }
-        out.push('\n');
-    }
-    out
 }

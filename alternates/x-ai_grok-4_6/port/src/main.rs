@@ -1,29 +1,33 @@
 use clap::Parser;
 use std::io::{self, Read};
-use ttfx::effects::{registry, Effect};
+use ttfx::effects;
 
 #[derive(Parser, Debug)]
-#[command(name = "ttfx", about = "Terminal text effects")]
-struct Cli {
-    /// Effect name (none registered in this skeleton)
-    #[arg(default_value = "")]
-    effect: String,
+#[command(name = "ttfx", about = "Terminal text effects (Rust port)")]
+struct Args {
+    /// Effect name (optional; no-op if unregistered)
+    #[arg(value_name = "EFFECT")]
+    effect: Option<String>,
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let args = Args::parse();
     let mut input = String::new();
     let _ = io::stdin().read_to_string(&mut input);
-
-    let effects: Vec<Box<dyn Effect>> = registry();
-    if let Some(eff) = effects.iter().find(|e| e.name() == cli.effect) {
-        for frame in eff.frames(&input) {
-            print!("{frame}");
-        }
-    } else if !cli.effect.is_empty() {
-        eprintln!("unknown effect: {}", cli.effect);
-        std::process::exit(1);
-    } else {
-        print!("{input}");
+    if input.is_empty() {
+        input = "No Input.\n".to_string();
     }
+
+    let registry = effects::registry();
+    if let Some(name) = args.effect.as_deref() {
+        if let Some(effect) = registry.iter().find(|e| e.name() == name) {
+            for frame in effect.frames(&input) {
+                print!("{frame}");
+            }
+            return;
+        }
+    }
+
+    // No-op: reprint preprocessed input as a single frame.
+    print!("{input}");
 }

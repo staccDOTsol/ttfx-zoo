@@ -1,8 +1,6 @@
 use super::Effect;
-use crate::engine::character::CharacterId;
-use crate::engine::terminal::Terminal;
-use crate::utils::easing::Easing;
-use crate::utils::geometry::{find_coords_on_circle, Coord};
+use crate::engine::terminal::{Terminal, TerminalConfig};
+use crate::utils::geometry::Coord;
 use crate::utils::graphics::{Color, ColorPair, Gradient};
 
 pub struct Bubbles;
@@ -13,10 +11,65 @@ impl Bubbles {
     }
 }
 
-struct Bubble {
-    chars: Vec<CharacterId>,
-    anchor: Coord,
-    radius: i32,
+impl Default for Bubbles {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn sgr_fg(color: Color) -> String {
+    let rgb = color.rgb;
+    let r = ((rgb >> 16) & 0xff) as u8;
+    let g = ((rgb >> 8) & 0xff) as u8;
+    let b = (rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+fn lerp_color(a: Color, b: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a.rgb >> 16) & 0xff) as f64;
+    let ag = ((a.rgb >> 8) & 0xff) as f64;
+    let ab = (a.rgb & 0xff) as f64;
+    let br = ((b.rgb >> 16) & 0xff) as f64;
+    let bg = ((b.rgb >> 8) & 0xff) as f64;
+    let bb = (b.rgb & 0xff) as f64;
+    let r = (ar + (br - ar) * t).round() as u32;
+    let g = (ag + (bg - ag) * t).round() as u32;
+    let bl = (ab + (bb - ab) * t).round() as u32;
+    Color::new((r << 16) | (g << 8) | bl)
+}
+
+fn gradient_at(g: &Gradient, t: f64) -> Color {
+    if g.stops.is_empty() {
+        return Color::new(0xffffff);
+    }
+    if g.stops.len() == 1 {
+        return g.stops[0];
+    }
+    let t = t.clamp(0.0, 1.0);
+    let n = (g.stops.len() - 1) as f64;
+    let x = t * n;
+    let i = (x.floor() as usize).min(g.stops.len() - 2);
+    let local = x - i as f64;
+    lerp_color(g.stops[i], g.stops[i + 1], local)
+}
+
+fn sample_palette(idx: usize) -> Color {
+    let stops = vec![
+        Color::from_hex("00d4ff"),
+        Color::from_hex("7b2cbf"),
+        Color::from_hex("ff6b9d"),
+        Color::from_hex("4cc9f0"),
+        Color::from_hex("80ffdb"),
+        Color::from_hex("f72585"),
+    ];
+    let g = Gradient::new(stops, 24);
+    gradient_at(&g, (idx % 24) as f64 / 23.0)
+}
+
+struct Cell {
+    ch: char,
+    coord: Coord,
     color: Color,
 }
 
@@ -26,212 +79,114 @@ impl Effect for Bubbles {
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let mut w = 80usize;
-        let mut h = 24usize;
-        let lines: Vec<&str> = input.lines().collect();
-        if !lines.is_empty() {
-            h = lines.len().max(1);
-            w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
-        }
-        let mut term = Terminal::from_input(input, w, h);
-        if term.get_characters().is_empty() {
-            return Vec::new();
+        let term = Terminal::new(input, TerminalConfig::default());
+        let canvas = &term.canvas;
+        let width = (canvas.right - canvas.left + 1).max(1) as usize;
+        let height = (canvas.top - canvas.bottom + 1).max(1) as usize;
+
+        let chars: Vec<Cell> = term
+            .get_characters()
+            .iter()
+            .filter(|c| c.input_symbol != " ")
+            .enumerate()
+            .map(|(i, c)| Cell {
+                ch: c.input_symbol.chars().next().unwrap_or(' '),
+                coord: c.input_coord,
+                color: sample_palette(i),
+            })
+            .collect();
+
+        if chars.is_empty() {
+            return vec![format!("\x1b[38;2;80;200;255m \x1b[0m\n")];
         }
 
-        let bubble_stops = vec![
-            Color::from_hex("d1f0fa").unwrap_or(Color::rgb(209, 240, 250)),
-            Color::from_hex("00d1ff").unwrap_or(Color::rgb(0, 209, 255)),
-            Color::from_hex("0078ff").unwrap_or(Color::rgb(0, 120, 255)),
-            Color::from_hex("8a2be2").unwrap_or(Color::rgb(138, 43, 226)),
-        ];
-        let sheen_grad = Gradient::new(bubble_stops, 8);
-        let sheen_colors = sheen_grad.colors();
-
-        let ids: Vec<CharacterId> = term.get_characters().iter().map(|c| c.id).collect();
-        let n = ids.len();
-        let group = ((n as f64).sqrt() as usize).clamp(4, 16);
-        let mut bubbles: Vec<Bubble> = Vec::new();
-        let mut i = 0;
-        let mut color_i = 0;
-        while i < n {
-            let end = (i + group).min(n);
-            let slice = &ids[i..end];
-            let mut sx = 0i32;
-            let mut sy = 0i32;
-            for id in slice {
-                if let Some(ch) = term.get_characters().iter().find(|c| c.id == *id) {
-                    sx += ch.input_coord.column;
-                    sy += ch.input_coord.row;
+        let bubble_size = 5i32;
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut used = vec![false; chars.len()];
+        for i in 0..chars.len() {
+            if used[i] {
+                continue;
+            }
+            let mut group = vec![i];
+            used[i] = true;
+            let origin = chars[i].coord;
+            for j in 0..chars.len() {
+                if used[j] {
+                    continue;
+                }
+                if origin.manhattan(chars[j].coord) <= bubble_size {
+                    used[j] = true;
+                    group.push(j);
                 }
             }
-            let cnt = slice.len() as i32;
-            let anchor = Coord::new(sx / cnt.max(1), sy / cnt.max(1));
-            let radius = ((slice.len() as f64).sqrt() as i32).max(2);
-            let color = sheen_colors[color_i % sheen_colors.len()];
-            color_i += 1;
-            bubbles.push(Bubble {
-                chars: slice.to_vec(),
-                anchor,
-                radius,
-                color,
-            });
-            i = end;
-        }
-
-        for b in &bubbles {
-            let ring = find_coords_on_circle(b.anchor, b.radius, b.chars.len());
-            for (idx, id) in b.chars.iter().enumerate() {
-                let dest = ring.get(idx).copied().unwrap_or(b.anchor);
-                if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                    let scn = ch.animation.new_scene("sheen");
-                    scn.is_looping = true;
-                    for c in &sheen_colors {
-                        scn.add_frame(
-                            ch.input_symbol,
-                            2,
-                            Some(ColorPair {
-                                fg: Some(*c),
-                                bg: None,
-                            }),
-                        );
-                    }
-                    scn.add_frame(
-                        ch.input_symbol,
-                        4,
-                        Some(ColorPair {
-                            fg: Some(b.color),
-                            bg: None,
-                        }),
-                    );
-                    ch.animation.activate_scene("sheen");
-                    let p = ch.motion.new_path("form");
-                    p.speed = 0.35;
-                    p.easing = Easing::OutSine;
-                    p.new_waypoint("c", dest);
-                }
-                term.set_character_visibility(*id, true);
-                if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                    ch.motion.activate_path("form");
-                }
-            }
+            groups.push(group);
         }
 
         let mut frames = Vec::new();
-        for _ in 0..36 {
-            term.step_all();
-            frames.push(colorize_frame(&term, &sheen_colors));
-        }
+        let n_groups = groups.len().max(1);
+        let rise_frames = 18usize;
+        let settle = 8usize;
+        let total = n_groups * 4 + rise_frames + settle;
 
-        for b in &bubbles {
-            let pop = find_coords_on_circle(b.anchor, b.radius + 3, b.chars.len());
-            for (idx, id) in b.chars.iter().enumerate() {
-                let dest = pop.get(idx).copied().unwrap_or(b.anchor);
-                if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                    let scn = ch.animation.new_scene("pop");
-                    scn.add_frame(
-                        '*',
-                        2,
-                        Some(ColorPair {
-                            fg: Some(Color::rgb(255, 255, 255)),
-                            bg: None,
-                        }),
-                    );
-                    scn.add_frame(
-                        ch.input_symbol,
-                        3,
-                        Some(ColorPair {
-                            fg: Some(b.color),
-                            bg: None,
-                        }),
-                    );
-                    ch.animation.activate_scene("pop");
-                    let p = ch.motion.new_path("pop_out");
-                    p.speed = 0.3;
-                    p.easing = Easing::OutCubic;
-                    p.new_waypoint("p", dest);
-                    ch.motion.activate_path("pop_out");
+        for t in 0..total {
+            let mut grid: Vec<Vec<Option<(char, Color)>>> = vec![vec![None; width]; height];
+
+            let phase = t as f64 / total.max(1) as f64;
+            for (gi, group) in groups.iter().enumerate() {
+                let start = gi * 3;
+                if t < start {
+                    continue;
+                }
+                let local = t.saturating_sub(start);
+                let rise = (local as f64 / rise_frames as f64).min(1.0);
+                let bob = ((t as f64 * 0.35 + gi as f64) * 0.8).sin() * (1.0 - rise) * 2.0;
+                let dy = ((1.0 - rise) * (canvas.top as f64 * 0.6) + bob).round() as i32;
+
+                for &idx in group {
+                    let c = &chars[idx];
+                    let col = c.coord.column - canvas.left;
+                    let row = c.coord.row - canvas.bottom + dy;
+                    if col < 0 || row < 0 {
+                        continue;
+                    }
+                    let cu = col as usize;
+                    let ru = row as usize;
+                    if ru < height && cu < width {
+                        let pulse = 0.5 + 0.5 * ((t as f64 * 0.2 + idx as f64 * 0.1).sin());
+                        let colr = lerp_color(c.color, Color::from_hex("ffffff"), pulse * 0.25 * (1.0 - phase));
+                        grid[ru][cu] = Some((c.ch, colr));
+                    }
                 }
             }
-        }
-        for _ in 0..18 {
-            term.step_all();
-            frames.push(colorize_frame(&term, &sheen_colors));
-        }
 
-        for id in &ids {
-            if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                let home = ch.input_coord;
-                let scn = ch.animation.new_scene("home");
-                let final_c = sheen_colors[id.0 as usize % sheen_colors.len()];
-                scn.add_frame(
-                    ch.input_symbol,
-                    8,
-                    Some(ColorPair {
-                        fg: Some(final_c),
-                        bg: None,
-                    }),
-                );
-                ch.animation.activate_scene("home");
-                let p = ch.motion.new_path("home");
-                p.speed = 0.45;
-                p.easing = Easing::InOutSine;
-                p.new_waypoint("h", home);
-                ch.motion.activate_path("home");
+            if t >= total.saturating_sub(settle) {
+                for c in &chars {
+                    let col = (c.coord.column - canvas.left) as usize;
+                    let row = (c.coord.row - canvas.bottom) as usize;
+                    if row < height && col < width {
+                        grid[row][col] = Some((c.ch, c.color));
+                    }
+                }
             }
-        }
-        for _ in 0..40 {
-            term.step_all();
-            frames.push(colorize_frame(&term, &sheen_colors));
+
+            let mut out = String::new();
+            for row in grid.iter().rev() {
+                for cell in row {
+                    match cell {
+                        Some((ch, color)) => {
+                            let _ = ColorPair::fg(*color);
+                            out.push_str(&sgr_fg(*color));
+                            out.push(*ch);
+                            out.push_str("\x1b[0m");
+                        }
+                        None => out.push(' '),
+                    }
+                }
+                out.push('\n');
+            }
+            frames.push(out);
         }
 
         frames
     }
-}
-
-fn colorize_frame(term: &Terminal, palette: &[Color]) -> String {
-    let raw = {
-        let mut t = Terminal::new(term.canvas.width, term.canvas.height);
-        t.canvas = term.canvas.clone();
-        // rebuild from current character positions
-        let _ = t;
-        String::new()
-    };
-    let _ = raw;
-    let w = term.canvas.width;
-    let h = term.canvas.height;
-    let mut grid = vec![(' ', None::<Color>); w * h];
-    for ch in term.get_characters() {
-        if !ch.is_visible {
-            continue;
-        }
-        let x = ch.current_coord.column;
-        let y = ch.current_coord.row;
-        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
-            let idx = y as usize * w + x as usize;
-            let col = ch
-                .animation
-                .current_character_visual
-                .colors
-                .and_then(|p| p.fg)
-                .or_else(|| {
-                    palette
-                        .get(ch.id.0 as usize % palette.len().max(1))
-                        .copied()
-                });
-            grid[idx] = (ch.animation.current_character_visual.symbol, col);
-        }
-    }
-    let mut out = String::with_capacity(w * h * 12);
-    for y in 0..h {
-        for x in 0..w {
-            let (sym, col) = grid[y * w + x];
-            if let Some(c) = col {
-                out.push_str(&format!("\x1b[38;2;{};{};{}m{}\x1b[0m", c.r, c.g, c.b, sym));
-            } else {
-                out.push(sym);
-            }
-        }
-        out.push('\n');
-    }
-    out
 }

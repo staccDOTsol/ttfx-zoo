@@ -1,7 +1,5 @@
 use super::Effect;
-use crate::engine::character::CharacterId;
-use crate::engine::terminal::Terminal;
-use crate::utils::easing::Easing;
+use crate::engine::terminal::{Terminal, TerminalConfig};
 use crate::utils::geometry::Coord;
 use crate::utils::graphics::{Color, ColorPair, Gradient};
 
@@ -13,117 +11,123 @@ impl Expand {
     }
 }
 
+fn sgr_fg(c: Color) -> String {
+    let r = ((c.rgb >> 16) & 0xff) as u8;
+    let g = ((c.rgb >> 8) & 0xff) as u8;
+    let b = (c.rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+fn lerp_color(a: Color, b: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a.rgb >> 16) & 0xff) as f64;
+    let ag = ((a.rgb >> 8) & 0xff) as f64;
+    let ab = (a.rgb & 0xff) as f64;
+    let br = ((b.rgb >> 16) & 0xff) as f64;
+    let bg = ((b.rgb >> 8) & 0xff) as f64;
+    let bb = (b.rgb & 0xff) as f64;
+    let r = (ar + (br - ar) * t) as u32;
+    let g = (ag + (bg - ag) * t) as u32;
+    let bl = (ab + (bb - ab) * t) as u32;
+    Color::new((r << 16) | (g << 8) | bl)
+}
+
+fn gradient_at(g: &Gradient, t: f64) -> Color {
+    if g.stops.is_empty() {
+        return Color::new(0xffffff);
+    }
+    if g.stops.len() == 1 {
+        return g.stops[0];
+    }
+    let t = t.clamp(0.0, 1.0);
+    let n = (g.stops.len() - 1) as f64;
+    let x = t * n;
+    let i = (x.floor() as usize).min(g.stops.len() - 2);
+    let f = x - i as f64;
+    lerp_color(g.stops[i], g.stops[i + 1], f)
+}
+
 impl Effect for Expand {
     fn name(&self) -> &str {
         "expand"
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let lines: Vec<&str> = input.lines().collect();
-        let height = lines.len().max(1);
-        let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
-        let mut term = Terminal::from_input(input, width, height);
+        let term = Terminal::new(input, TerminalConfig::default());
+        let chars: Vec<_> = term.get_characters().to_vec();
+        if chars.is_empty() {
+            return vec!["\x1b[38;2;255;255;255m \x1b[0m\n".to_string()];
+        }
 
-        let center = Coord {
-            column: (width as i32) / 2,
-            row: (height as i32) / 2,
-        };
+        let max_col = chars.iter().map(|c| c.input_coord.column).max().unwrap_or(1);
+        let max_row = chars.iter().map(|c| c.input_coord.row).max().unwrap_or(1);
+        let center = Coord::new((max_col + 1) / 2, (max_row + 1) / 2);
+
+        let mut max_d = 0i32;
+        let distances: Vec<i32> = chars
+            .iter()
+            .map(|c| {
+                let d = c.input_coord.manhattan(center);
+                if d > max_d {
+                    max_d = d;
+                }
+                d
+            })
+            .collect();
 
         let gradient = Gradient::new(
             vec![
-                Color::from_hex("8A008A").unwrap_or(Color::rgb(138, 0, 138)),
-                Color::from_hex("00D1FF").unwrap_or(Color::rgb(0, 209, 255)),
-                Color::from_hex("FFFFFF").unwrap_or(Color::rgb(255, 255, 255)),
+                Color::from_hex("08e8de"),
+                Color::from_hex("ff6ad5"),
+                Color::from_hex("c774e8"),
+                Color::from_hex("fdfd96"),
             ],
-            12,
+            8,
         );
-        let palette = gradient.colors();
 
-        let ids: Vec<CharacterId> = term.get_characters().iter().map(|c| c.id).collect();
-        for id in &ids {
-            if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                let dist = ch.input_coord.distance(center);
-                let idx = if palette.is_empty() {
-                    0
-                } else {
-                    ((dist * 0.35) as usize) % palette.len()
-                };
-                let color = palette.get(idx).copied().unwrap_or(Color::rgb(0, 209, 255));
-                let scn = ch.animation.new_scene("expand");
-                scn.add_frame(
-                    ch.input_symbol,
-                    1,
-                    Some(ColorPair {
-                        fg: Some(color),
-                        bg: None,
-                    }),
-                );
-                ch.animation.activate_scene("expand");
-                ch.motion.current_coord = center;
-                ch.current_coord = center;
-                let path = ch.motion.new_path("home");
-                path.speed = 0.35;
-                path.easing = Easing::OutCubic;
-                path.new_waypoint("dest", ch.input_coord);
-                ch.motion.activate_path("home");
-            }
-            term.set_character_visibility(*id, true);
-        }
+        let hold = 2usize;
+        let n_frames = (max_d as usize + 1).max(1) * hold + 4;
+        let mut out = Vec::with_capacity(n_frames);
 
-        let mut out = Vec::new();
-        for _ in 0..90 {
-            term.step_all();
-            out.push(render_ansi(&term, width, height));
-            let settled = term.get_characters().iter().all(|c| {
-                c.current_coord.column == c.input_coord.column
-                    && c.current_coord.row == c.input_coord.row
-            });
-            if settled && out.len() > 8 {
-                break;
+        for f in 0..n_frames {
+            let radius = (f / hold) as i32;
+            let mut grid: Vec<Vec<Option<(String, ColorPair)>>> =
+                vec![vec![None; (max_col as usize).max(1)]; (max_row as usize).max(1)];
+
+            for (i, ch) in chars.iter().enumerate() {
+                if distances[i] <= radius {
+                    let t = if max_d == 0 {
+                        0.0
+                    } else {
+                        distances[i] as f64 / max_d as f64
+                    };
+                    let color = gradient_at(&gradient, t);
+                    let r = (ch.input_coord.row - 1) as usize;
+                    let c = (ch.input_coord.column - 1) as usize;
+                    if r < grid.len() && c < grid[r].len() {
+                        grid[r][c] = Some((ch.input_symbol.clone(), ColorPair::fg(color)));
+                    }
+                }
             }
-        }
-        if out.is_empty() {
-            out.push(render_ansi(&term, width, height));
+
+            let mut frame = String::new();
+            for row in &grid {
+                for cell in row {
+                    match cell {
+                        Some((sym, pair)) => {
+                            if let Some(fg) = pair.fg {
+                                frame.push_str(&sgr_fg(fg));
+                            }
+                            frame.push_str(sym);
+                            frame.push_str("\x1b[0m");
+                        }
+                        None => frame.push(' '),
+                    }
+                }
+                frame.push('\n');
+            }
+            out.push(frame);
         }
         out
     }
-}
-
-fn render_ansi(term: &Terminal, width: usize, height: usize) -> String {
-    let mut grid: Vec<Vec<(char, Option<ColorPair>)>> =
-        vec![vec![(' ', None); width]; height];
-    for ch in term.get_characters() {
-        if !ch.is_visible {
-            continue;
-        }
-        let x = ch.current_coord.column;
-        let y = ch.current_coord.row;
-        if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
-            let vis = &ch.animation.current_character_visual;
-            grid[y as usize][x as usize] = (vis.symbol, vis.colors);
-        }
-    }
-    let mut s = String::new();
-    for row in grid {
-        for (sym, colors) in row {
-            if let Some(pair) = colors {
-                if let Some(fg) = pair.fg {
-                    s.push_str(&format!("\x1b[38;2;{};{};{}m", fg.r, fg.g, fg.b));
-                }
-                if let Some(bg) = pair.bg {
-                    s.push_str(&format!("\x1b[48;2;{};{};{}m", bg.r, bg.g, bg.b));
-                }
-                s.push(sym);
-                s.push_str("\x1b[0m");
-            } else if sym != ' ' {
-                s.push_str("\x1b[38;2;0;209;255m");
-                s.push(sym);
-                s.push_str("\x1b[0m");
-            } else {
-                s.push(' ');
-            }
-        }
-        s.push('\n');
-    }
-    s
 }

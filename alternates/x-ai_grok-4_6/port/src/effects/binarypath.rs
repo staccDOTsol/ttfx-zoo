@@ -1,9 +1,6 @@
 use super::Effect;
-use crate::engine::character::CharacterId;
-use crate::engine::terminal::Terminal;
-use crate::utils::easing::Easing;
-use crate::utils::geometry::Coord;
-use crate::utils::graphics::{Color, ColorPair, Gradient};
+use crate::engine::terminal::{Terminal, TerminalConfig};
+use crate::utils::graphics::{Color, ColorPair};
 
 pub struct Binarypath;
 
@@ -13,152 +10,114 @@ impl Binarypath {
     }
 }
 
+fn sgr_fg(rgb: u32) -> String {
+    let r = ((rgb >> 16) & 0xff) as u8;
+    let g = ((rgb >> 8) & 0xff) as u8;
+    let b = (rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    (a as f64 + (b as f64 - a as f64) * t).round() as u8
+}
+
+fn lerp_color(a: Color, b: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a.rgb >> 16) & 0xff) as u8;
+    let ag = ((a.rgb >> 8) & 0xff) as u8;
+    let ab = (a.rgb & 0xff) as u8;
+    let br = ((b.rgb >> 16) & 0xff) as u8;
+    let bg = ((b.rgb >> 8) & 0xff) as u8;
+    let bb = (b.rgb & 0xff) as u8;
+    let r = lerp_u8(ar, br, t) as u32;
+    let g = lerp_u8(ag, bg, t) as u32;
+    let bch = lerp_u8(ab, bb, t) as u32;
+    Color::new((r << 16) | (g << 8) | bch)
+}
+
+fn style_char(ch: &str, pair: ColorPair) -> String {
+    let mut out = String::new();
+    if let Some(fg) = pair.fg {
+        out.push_str(&sgr_fg(fg.rgb));
+    }
+    out.push_str(ch);
+    out.push_str("\x1b[0m");
+    out
+}
+
 impl Effect for Binarypath {
     fn name(&self) -> &str {
         "binarypath"
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let lines: Vec<&str> = input.lines().collect();
-        let height = lines.len().max(1);
-        let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
-        let mut term = Terminal::from_input(input, width, height);
-
-        let final_gradient = Gradient::new(
-            vec![
-                Color::from_hex("00ffaa").unwrap_or(Color::rgb(0, 255, 170)),
-                Color::from_hex("00ddff").unwrap_or(Color::rgb(0, 221, 255)),
-                Color::from_hex("0088ff").unwrap_or(Color::rgb(0, 136, 255)),
-            ],
-            8,
-        );
-        let binary_gradient = Gradient::new(
-            vec![
-                Color::from_hex("003300").unwrap_or(Color::rgb(0, 51, 0)),
-                Color::from_hex("00ff00").unwrap_or(Color::rgb(0, 255, 0)),
-            ],
-            6,
-        );
-        let final_colors = final_gradient.colors();
-        let bin_colors = binary_gradient.colors();
-
-        let ids: Vec<CharacterId> = term.get_characters().iter().map(|c| c.id).collect();
-        if ids.is_empty() {
-            return vec![term.get_formatted_output_string()];
+        let mut terminal = Terminal::new(input, TerminalConfig::default());
+        let chars: Vec<_> = terminal.get_characters().to_vec();
+        if chars.is_empty() {
+            return vec![format!("\x1b[38;2;0;255;65m \x1b[0m")];
         }
 
-        for ch in term.get_characters_mut() {
-            let bits: Vec<char> = format!("{:08b}", ch.input_symbol as u32)
-                .chars()
+        let max_col = chars.iter().map(|c| c.input_coord.column).max().unwrap_or(1);
+        let max_row = chars.iter().map(|c| c.input_coord.row).max().unwrap_or(1);
+        let width = max_col.max(1) as usize;
+        let height = max_row.max(1) as usize;
+
+        let green = Color::from_hex("#00ff41");
+        let dim_green = Color::from_hex("#003b00");
+        let cyan = Color::from_hex("#00d4ff");
+        let white = Color::from_hex("#e8ffe8");
+
+        let n = chars.len();
+        let travel = (width.max(height) + 8).max(12);
+        let settle = 8usize;
+        let hold = 6usize;
+        let total = travel + settle + hold;
+
+        let mut out_frames = Vec::with_capacity(total);
+
+        for t in 0..total {
+            let mut grid: Vec<Vec<String>> = (0..height)
+                .map(|_| vec![" ".to_string(); width])
                 .collect();
-            {
-                let scn = ch.animation.new_scene("binary");
-                scn.is_looping = true;
-                for (i, &bit) in bits.iter().enumerate() {
-                    let col = bin_colors[i % bin_colors.len()];
-                    scn.add_frame(
-                        bit,
-                        2,
-                        Some(ColorPair {
-                            fg: Some(col),
-                            bg: None,
-                        }),
-                    );
+
+            for (i, ch) in chars.iter().enumerate() {
+                let col = ch.input_coord.column.max(1) as usize;
+                let row = ch.input_coord.row.max(1) as usize;
+                if row == 0 || col == 0 || row > height || col > width {
+                    continue;
+                }
+                let delay = (i * 3) % (travel / 2 + 1);
+                let local = t.saturating_sub(delay);
+
+                let (sym, color) = if local < travel {
+                    let prog = local as f64 / travel as f64;
+                    let bits = if ((i + local) % 2) == 0 { "0" } else { "1" };
+                    let c = lerp_color(dim_green, green, prog);
+                    (bits.to_string(), ColorPair::fg(c))
+                } else if local < travel + settle {
+                    let p = (local - travel) as f64 / settle as f64;
+                    let c = lerp_color(cyan, white, p);
+                    (ch.input_symbol.clone(), ColorPair::fg(c))
+                } else {
+                    (ch.input_symbol.clone(), ColorPair::fg(white))
+                };
+
+                grid[row - 1][col - 1] = style_char(&sym, color);
+            }
+
+            let mut frame = String::new();
+            for (ri, line) in grid.iter().enumerate() {
+                for cell in line {
+                    frame.push_str(cell);
+                }
+                if ri + 1 < height {
+                    frame.push('\n');
                 }
             }
-            {
-                let scn = ch.animation.new_scene("final");
-                let idx = ((ch.input_coord.column + ch.input_coord.row).unsigned_abs() as usize)
-                    % final_colors.len();
-                scn.add_frame(
-                    ch.input_symbol,
-                    1,
-                    Some(ColorPair {
-                        fg: Some(final_colors[idx]),
-                        bg: None,
-                    }),
-                );
-            }
-            ch.animation.activate_scene("binary");
-            let dest = ch.input_coord;
-            let start = Coord::new(0, dest.row);
-            ch.motion.current_coord = start;
-            ch.current_coord = start;
-            {
-                let path = ch.motion.new_path("home");
-                path.speed = 0.35;
-                path.easing = Easing::OutQuad;
-                path.new_waypoint("end", dest);
-            }
-            ch.motion.activate_path("home");
+            out_frames.push(frame);
         }
 
-        for id in &ids {
-            term.set_character_visibility(*id, true);
-        }
-
-        let mut frames = Vec::new();
-        let max_frames = 180usize;
-        for tick in 0..max_frames {
-            if tick == 90 {
-                for ch in term.get_characters_mut() {
-                    ch.animation.activate_scene("final");
-                }
-            }
-            term.step_all();
-            frames.push(render_ansi(&term));
-            let all_home = term.get_characters().iter().all(|c| {
-                c.current_coord == c.input_coord && tick > 90
-            });
-            if all_home && tick > 100 {
-                break;
-            }
-        }
-        // hold final styled frame
-        for _ in 0..8 {
-            frames.push(render_ansi(&term));
-        }
-        frames
+        let _ = terminal.get_characters_mut();
+        out_frames
     }
-}
-
-fn render_ansi(term: &Terminal) -> String {
-    let w = term.canvas.width;
-    let h = term.canvas.height;
-    let mut grid: Vec<Vec<(char, Option<Color>)>> = vec![vec![(' ', None); w]; h];
-    for ch in term.get_characters() {
-        if !ch.is_visible {
-            continue;
-        }
-        let x = ch.current_coord.column;
-        let y = ch.current_coord.row;
-        if x < 0 || y < 0 {
-            continue;
-        }
-        let ux = x as usize;
-        let uy = y as usize;
-        if ux < w && uy < h {
-            let vis = &ch.animation.current_character_visual;
-            let fg = vis.colors.and_then(|p| p.fg).or_else(|| {
-                ch.colors.and_then(|p| p.fg)
-            });
-            grid[uy][ux] = (vis.symbol, fg);
-        }
-    }
-    let mut out = String::new();
-    for row in grid {
-        for (sym, fg) in row {
-            if let Some(c) = fg {
-                out.push_str(&format!("\x1b[38;2;{};{};{}m{}\x1b[0m", c.r, c.g, c.b, sym));
-            } else if sym != ' ' {
-                out.push_str("\x1b[38;2;0;255;128m");
-                out.push(sym);
-                out.push_str("\x1b[0m");
-            } else {
-                out.push(sym);
-            }
-        }
-        out.push('\n');
-    }
-    out
 }

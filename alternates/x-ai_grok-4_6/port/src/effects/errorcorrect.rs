@@ -1,7 +1,6 @@
 use super::Effect;
-use crate::engine::terminal::Terminal;
-use crate::utils::geometry::Coord;
-use crate::utils::graphics::{Color, Gradient};
+use crate::engine::terminal::{Terminal, TerminalConfig};
+use crate::utils::graphics::Color;
 
 pub struct Errorcorrect;
 
@@ -11,123 +10,102 @@ impl Errorcorrect {
     }
 }
 
+fn sgr_fg(rgb: u32) -> String {
+    let r = (rgb >> 16) & 0xff;
+    let g = (rgb >> 8) & 0xff;
+    let b = rgb & 0xff;
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
 impl Effect for Errorcorrect {
     fn name(&self) -> &str {
         "errorcorrect"
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let width = input
-            .lines()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let height = input.lines().count().max(1);
-        let mut term = Terminal::from_input(input, width, height);
-
-        let error_color = Color::from_hex("bb0000").unwrap_or(Color::rgb(187, 0, 0));
-        let correct_color = Color::from_hex("00bb00").unwrap_or(Color::rgb(0, 187, 0));
-        let wipe = Gradient::new(vec![error_color, correct_color], 8).colors();
-
-        let ids: Vec<_> = term.get_characters().iter().map(|c| c.id).collect();
-        for id in &ids {
-            term.set_character_visibility(*id, true);
-        }
-
-        // Pairwise swap current positions (simple error-correct setup).
-        {
-            let chars = term.get_characters_mut();
-            let n = chars.len();
-            let mut i = 0;
-            while i + 1 < n {
-                let a = chars[i].current_coord;
-                let b = chars[i + 1].current_coord;
-                chars[i].current_coord = b;
-                chars[i].motion.current_coord = b;
-                chars[i + 1].current_coord = a;
-                chars[i + 1].motion.current_coord = a;
-                i += 2;
-            }
-        }
-
-        let start_coords: Vec<Coord> = term
+        let term = Terminal::new(input, TerminalConfig::default());
+        let chars: Vec<(i32, i32, String)> = term
             .get_characters()
             .iter()
-            .map(|c| c.current_coord)
-            .collect();
-        let dest_coords: Vec<Coord> = term
-            .get_characters()
-            .iter()
-            .map(|c| c.input_coord)
-            .collect();
-        let symbols: Vec<char> = term
-            .get_characters()
-            .iter()
-            .map(|c| c.input_symbol)
+            .map(|c| (c.input_coord.column, c.input_coord.row, c.input_symbol.clone()))
             .collect();
 
-        let steps = 18usize;
-        let mut out = Vec::with_capacity(steps + 4);
+        let max_col = chars.iter().map(|(c, _, _)| *c).max().unwrap_or(1);
+        let max_row = chars.iter().map(|(_, r, _)| *r).max().unwrap_or(1);
 
-        for s in 0..steps {
-            let t = s as f64 / (steps - 1).max(1) as f64;
-            let color = wipe[(s * wipe.len() / steps).min(wipe.len().saturating_sub(1))];
-            let mut grid = vec![vec![' '; width]; height];
-            let mut paint = vec![vec![None; width]; height];
-            for (i, &sym) in symbols.iter().enumerate() {
-                let a = start_coords[i];
-                let b = dest_coords[i];
-                let col = (a.column as f64 + (b.column - a.column) as f64 * t).round() as i32;
-                let row = (a.row as f64 + (b.row - a.row) as f64 * t).round() as i32;
-                if col >= 0 && row >= 0 {
-                    let x = col as usize;
-                    let y = row as usize;
-                    if x < width && y < height {
-                        grid[y][x] = sym;
-                        paint[y][x] = Some(color);
+        let error_color = Color::from_hex("bb0000");
+        let correct_color = Color::from_hex("00bb00");
+        let scan_color = Color::from_hex("ffffff");
+        let final_color = Color::from_hex("8A008A");
+        let reset = "\x1b[0m";
+
+        let n = chars.len().max(1);
+        let scan_frames = (max_row as usize).saturating_mul(2).max(8) + 4;
+        let flip_frames = n.min(24) + 8;
+        let settle = 6usize;
+        let total = scan_frames + flip_frames + settle;
+
+        let mut out = Vec::with_capacity(total);
+        for f in 0..total {
+            let mut grid: Vec<Vec<String>> =
+                vec![vec![" ".to_string(); max_col as usize]; max_row as usize];
+
+            let scan_row = if f < scan_frames {
+                ((f as i32) % (max_row.max(1))) + 1
+            } else {
+                -1
+            };
+            let revealed = if f < scan_frames {
+                0
+            } else {
+                ((f - scan_frames) * n) / flip_frames.max(1)
+            };
+
+            for (i, (col, row, sym)) in chars.iter().enumerate() {
+                let cidx = (*col as usize).saturating_sub(1);
+                let ridx = (*row as usize).saturating_sub(1);
+                if ridx >= grid.len() || cidx >= grid[0].len() {
+                    continue;
+                }
+                let rgb = if *row == scan_row {
+                    scan_color.rgb
+                } else if f < scan_frames {
+                    error_color.rgb
+                } else if i < revealed {
+                    if f >= scan_frames + flip_frames {
+                        final_color.rgb
+                    } else {
+                        correct_color.rgb
                     }
-                }
+                } else {
+                    error_color.rgb
+                };
+                let glyph = if f < scan_frames && i % 3 == (f % 3) {
+                    match (i + f) % 5 {
+                        0 => "#".to_string(),
+                        1 => "%".to_string(),
+                        2 => "&".to_string(),
+                        3 => "*".to_string(),
+                        _ => "?".to_string(),
+                    }
+                } else {
+                    sym.clone()
+                };
+                grid[ridx][cidx] = format!("{}{}{}", sgr_fg(rgb), glyph, reset);
             }
-            out.push(render_ansi(&grid, &paint));
-        }
 
-        // Hold corrected text in green.
-        let mut grid = vec![vec![' '; width]; height];
-        let mut paint = vec![vec![None; width]; height];
-        for (i, &sym) in symbols.iter().enumerate() {
-            let c = dest_coords[i];
-            if c.column >= 0 && c.row >= 0 {
-                let x = c.column as usize;
-                let y = c.row as usize;
-                if x < width && y < height {
-                    grid[y][x] = sym;
-                    paint[y][x] = Some(correct_color);
+            let mut frame = String::new();
+            for (ri, row) in grid.iter().enumerate() {
+                if ri > 0 {
+                    frame.push('\n');
+                }
+                for cell in row {
+                    frame.push_str(cell);
                 }
             }
-        }
-        let hold = render_ansi(&grid, &paint);
-        for _ in 0..4 {
-            out.push(hold.clone());
+            frame.push('\n');
+            out.push(frame);
         }
         out
     }
-}
-
-fn render_ansi(grid: &[Vec<char>], paint: &[Vec<Option<Color>>]) -> String {
-    let mut s = String::new();
-    for (y, row) in grid.iter().enumerate() {
-        for (x, ch) in row.iter().enumerate() {
-            if let Some(c) = paint[y][x] {
-                s.push_str(&format!(
-                    "\x1b[38;2;{};{};{}m{}\x1b[0m",
-                    c.r, c.g, c.b, ch
-                ));
-            } else {
-                s.push(*ch);
-            }
-        }
-        s.push('\n');
-    }
-    s
 }

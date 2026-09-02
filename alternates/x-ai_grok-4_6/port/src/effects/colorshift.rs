@@ -1,5 +1,5 @@
 use super::Effect;
-use crate::engine::terminal::Terminal;
+use crate::engine::terminal::{Terminal, TerminalConfig};
 use crate::utils::graphics::{Color, ColorPair, Gradient};
 
 pub struct Colorshift;
@@ -10,118 +10,105 @@ impl Colorshift {
     }
 }
 
+impl Default for Colorshift {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn sgr_fg(c: Color) -> String {
+    let rgb = c.rgb;
+    let r = ((rgb >> 16) & 0xff) as u8;
+    let g = ((rgb >> 8) & 0xff) as u8;
+    let b = (rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+fn lerp_color(a: Color, b: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a.rgb >> 16) & 0xff) as f64;
+    let ag = ((a.rgb >> 8) & 0xff) as f64;
+    let ab = (a.rgb & 0xff) as f64;
+    let br = ((b.rgb >> 16) & 0xff) as f64;
+    let bg = ((b.rgb >> 8) & 0xff) as f64;
+    let bb = (b.rgb & 0xff) as f64;
+    let r = (ar + (br - ar) * t).round() as u32;
+    let g = (ag + (bg - ag) * t).round() as u32;
+    let bl = (ab + (bb - ab) * t).round() as u32;
+    Color::new((r << 16) | (g << 8) | bl)
+}
+
+fn sample_gradient(g: &Gradient, t: f64) -> Color {
+    if g.stops.is_empty() {
+        return Color::new(0xffffff);
+    }
+    if g.stops.len() == 1 {
+        return g.stops[0];
+    }
+    let t = t.clamp(0.0, 1.0);
+    let n = (g.stops.len() - 1) as f64;
+    let x = t * n;
+    let i = (x.floor() as usize).min(g.stops.len() - 2);
+    let frac = x - i as f64;
+    lerp_color(g.stops[i], g.stops[i + 1], frac)
+}
+
 impl Effect for Colorshift {
     fn name(&self) -> &str {
         "colorshift"
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let width = input
-            .lines()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let height = input.lines().count().max(1);
-        let mut term = Terminal::from_input(input, width, height);
-
-        let stops = vec![
-            Color::rgb(0xe9, 0x60, 0x77),
-            Color::rgb(0xe6, 0x1f, 0x44),
-            Color::rgb(0x8c, 0x1b, 0x9f),
-            Color::rgb(0x49, 0x1c, 0x8c),
-            Color::rgb(0x20, 0x5c, 0xaa),
-            Color::rgb(0x0e, 0xaa, 0x94),
-            Color::rgb(0x16, 0xdb, 0x75),
-            Color::rgb(0x8c, 0xe0, 0x1e),
-        ];
-        let gradient = Gradient::new(stops, 36);
-        let palette = gradient.colors();
-        let pal_len = palette.len().max(1);
-
-        let ids: Vec<_> = term.get_characters().iter().map(|c| c.id).collect();
-        for id in &ids {
-            term.set_character_visibility(*id, true);
+        let term = Terminal::new(input, TerminalConfig::default());
+        let chars = term.get_characters();
+        if chars.is_empty() {
+            return vec!["\x1b[38;2;255;255;255m\x1b[0m\n".to_string()];
         }
 
-        let cycles = pal_len * 2;
-        let mut out = Vec::with_capacity(cycles);
+        let gradient = Gradient::new(
+            vec![
+                Color::from_hex("00c3ff"),
+                Color::from_hex("ffff1c"),
+                Color::from_hex("ff00aa"),
+                Color::from_hex("00ff88"),
+                Color::from_hex("00c3ff"),
+            ],
+            24,
+        );
 
-        for frame_i in 0..cycles {
-            let chars_snapshot: Vec<_> = term
-                .get_characters()
-                .iter()
-                .map(|c| {
-                    (
-                        c.id,
-                        c.input_symbol,
-                        c.input_coord.column,
-                        c.input_coord.row,
-                    )
-                })
-                .collect();
+        let max_col = chars.iter().map(|c| c.input_coord.column).max().unwrap_or(1);
+        let max_row = chars.iter().map(|c| c.input_coord.row).max().unwrap_or(1);
+        let width = max_col.max(1) as usize;
+        let height = max_row.max(1) as usize;
 
-            for (id, symbol, col, row) in &chars_snapshot {
-                let idx = ((*col as usize)
-                    .wrapping_add(*row as usize)
-                    .wrapping_add(frame_i))
-                    % pal_len;
-                let color = palette[idx];
-                if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                    ch.colors = Some(ColorPair {
-                        fg: Some(color),
-                        bg: None,
-                    });
-                    ch.animation.set_appearance(*symbol, Some(color));
-                    let scn_id = format!("cs-{}-{}", id.0, frame_i);
-                    {
-                        let scn = ch.animation.new_scene(scn_id.clone());
-                        scn.add_frame(
-                            *symbol,
-                            1,
-                            Some(ColorPair {
-                                fg: Some(color),
-                                bg: None,
-                            }),
-                        );
-                    }
-                    ch.animation.activate_scene(&scn_id);
-                }
-            }
+        let n_frames = 48usize;
+        let mut out = Vec::with_capacity(n_frames);
 
-            term.step_all();
-            let raw = term.get_formatted_output_string();
-            let mut painted = String::new();
-            for ch in term.get_characters() {
-                if !ch.is_visible {
+        for f in 0..n_frames {
+            let phase = f as f64 / n_frames as f64;
+            let mut grid: Vec<Vec<String>> = vec![vec![" ".to_string(); width]; height];
+            for ch in chars {
+                let col = (ch.input_coord.column - 1).max(0) as usize;
+                let row = (ch.input_coord.row - 1).max(0) as usize;
+                if row >= height || col >= width {
                     continue;
                 }
-                let color = ch
-                    .animation
-                    .current_character_visual
-                    .colors
-                    .and_then(|p| p.fg)
-                    .or_else(|| ch.colors.and_then(|p| p.fg))
-                    .unwrap_or(Color::rgb(255, 255, 255));
-                painted.push_str(&format!(
-                    "\x1b[{};{}H\x1b[38;2;{};{};{}m{}",
-                    ch.current_coord.row + 1,
-                    ch.current_coord.column + 1,
-                    color.r,
-                    color.g,
-                    color.b,
-                    ch.animation.current_character_visual.symbol
-                ));
+                let along = (col as f64 / width.max(1) as f64 + phase).fract();
+                let color = sample_gradient(&gradient, along);
+                let _pair = ColorPair::fg(color);
+                let mut cell = sgr_fg(color);
+                cell.push_str(&ch.input_symbol);
+                cell.push_str("\x1b[0m");
+                grid[row][col] = cell;
             }
-            painted.push_str("\x1b[0m");
-            if painted.chars().filter(|c| !c.is_control()).count() == 0 {
-                for line in raw.lines() {
-                    painted.push_str("\x1b[38;2;233;96;119m");
-                    painted.push_str(line);
-                    painted.push_str("\x1b[0m\n");
+            let mut frame = String::new();
+            for row in grid {
+                for cell in row {
+                    frame.push_str(&cell);
                 }
+                frame.push('\n');
             }
-            out.push(painted);
+            out.push(frame);
         }
         out
     }

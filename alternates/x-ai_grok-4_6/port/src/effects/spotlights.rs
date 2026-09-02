@@ -1,9 +1,7 @@
 use super::Effect;
-use crate::engine::character::CharacterId;
-use crate::engine::terminal::Terminal;
-use crate::utils::easing::Easing;
+use crate::engine::terminal::{Terminal, TerminalConfig};
 use crate::utils::geometry::Coord;
-use crate::utils::graphics::{Color, ColorPair, Gradient};
+use crate::utils::graphics::Color;
 
 pub struct Spotlights;
 
@@ -13,150 +11,144 @@ impl Spotlights {
     }
 }
 
+fn sgr_fg(c: Color) -> String {
+    let r = ((c.rgb >> 16) & 0xff) as u8;
+    let g = ((c.rgb >> 8) & 0xff) as u8;
+    let b = (c.rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+fn dim_color(c: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let r = ((c.rgb >> 16) & 0xff) as f64;
+    let g = ((c.rgb >> 8) & 0xff) as f64;
+    let b = (c.rgb & 0xff) as f64;
+    let r = (r * t) as u32;
+    let g = (g * t) as u32;
+    let b = (b * t) as u32;
+    Color::new((r << 16) | (g << 8) | b)
+}
+
+struct Spot {
+    pos: Coord,
+    vel_c: i32,
+    vel_r: i32,
+    radius: i32,
+    color: Color,
+}
+
 impl Effect for Spotlights {
     fn name(&self) -> &str {
         "spotlights"
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let lines: Vec<&str> = input.lines().collect();
-        let height = lines.len().max(1);
-        let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
-        let mut term = Terminal::from_input(input, width, height.max(8));
-        if term.get_characters().is_empty() {
-            for (row, line) in lines.iter().enumerate() {
-                for (col, ch) in line.chars().enumerate() {
-                    term.add_character(ch, Coord::new(col as i32, row as i32));
+        let term = Terminal::new(input, TerminalConfig::default());
+        let chars: Vec<_> = term
+            .get_characters()
+            .iter()
+            .map(|c| (c.input_coord, c.input_symbol.clone()))
+            .collect();
+        if chars.is_empty() {
+            return vec![];
+        }
+
+        let max_col = chars.iter().map(|(c, _)| c.column).max().unwrap_or(1);
+        let max_row = chars.iter().map(|(c, _)| c.row).max().unwrap_or(1);
+
+        let palette = [
+            Color::from_hex("#ffffaa"),
+            Color::from_hex("#88ccff"),
+            Color::from_hex("#ffaa66"),
+            Color::from_hex("#ccff88"),
+        ];
+
+        let mut spots = vec![
+            Spot {
+                pos: Coord::new(1, 1),
+                vel_c: 1,
+                vel_r: 1,
+                radius: 4,
+                color: palette[0],
+            },
+            Spot {
+                pos: Coord::new(max_col.max(2), max_row.max(2) / 2 + 1),
+                vel_c: -1,
+                vel_r: 1,
+                radius: 5,
+                color: palette[1],
+            },
+            Spot {
+                pos: Coord::new(max_col.max(2) / 2 + 1, max_row.max(2)),
+                vel_c: 1,
+                vel_r: -1,
+                radius: 3,
+                color: palette[2],
+            },
+        ];
+
+        let n_frames = 48usize;
+        let mut out = Vec::with_capacity(n_frames);
+        let reset = "\x1b[0m";
+        let dark = Color::from_hex("#222233");
+
+        for f in 0..n_frames {
+            for s in &mut spots {
+                s.pos.column += s.vel_c;
+                s.pos.row += s.vel_r;
+                if s.pos.column <= 1 || s.pos.column >= max_col {
+                    s.vel_c = -s.vel_c;
+                    s.pos.column = s.pos.column.clamp(1, max_col);
+                }
+                if s.pos.row <= 1 || s.pos.row >= max_row {
+                    s.vel_r = -s.vel_r;
+                    s.pos.row = s.pos.row.clamp(1, max_row);
                 }
             }
-        }
 
-        let beam = Gradient::new(
-            vec![
-                Color::rgb(0x10, 0x10, 0x18),
-                Color::rgb(0xff, 0xf4, 0xa3),
-                Color::rgb(0xff, 0xff, 0xff),
-            ],
-            8,
-        )
-        .colors();
-        let idle = Color::rgb(0x2a, 0x2a, 0x38);
+            let mut lines: Vec<String> = (0..=max_row as usize)
+                .map(|_| String::new())
+                .collect();
+            let mut last_row = 1i32;
+            let mut last_col = 0i32;
 
-        let ids: Vec<CharacterId> = term.get_characters().iter().map(|c| c.id).collect();
-        for id in &ids {
-            term.set_character_visibility(*id, true);
-        }
+            for (coord, sym) in &chars {
+                if coord.row != last_row {
+                    last_row = coord.row;
+                    last_col = 0;
+                }
+                while last_col + 1 < coord.column {
+                    lines[coord.row as usize].push(' ');
+                    last_col += 1;
+                }
 
-        // virtual spotlight wanderers
-        let mut spots: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
-        let n_spots = 3usize;
-        for i in 0..n_spots {
-            let a = (i as f64) * std::f64::consts::TAU / n_spots as f64;
-            spots.push((
-                width as f64 * 0.5 + (width as f64 * 0.25) * a.cos(),
-                height as f64 * 0.5 + (height as f64 * 0.25) * a.sin(),
-                0.35 + i as f64 * 0.07,
-                a,
-                4.0 + i as f64,
-            ));
-        }
-
-        let mut frames = Vec::new();
-        let total = 90usize.max(ids.len() + 20);
-        for tick in 0..total {
-            for spot in &mut spots {
-                spot.3 += 0.08 + spot.2 * 0.02;
-                let tx = width as f64 * 0.5 + (width as f64 * 0.42) * spot.3.cos();
-                let ty = height as f64 * 0.5 + (height as f64 * 0.38) * (spot.3 * 1.3).sin();
-                spot.0 += (tx - spot.0) * 0.12;
-                spot.1 += (ty - spot.1) * 0.12;
-            }
-
-            {
-                let chars = term.get_characters_mut();
-                for ch in chars.iter_mut() {
-                    let mut lit = 0.0f64;
-                    for spot in &spots {
-                        let d = ((ch.input_coord.column as f64 - spot.0).powi(2)
-                            + (ch.input_coord.row as f64 - spot.1).powi(2))
-                        .sqrt();
-                        let fall = (1.0 - (d / spot.4).min(1.0)).max(0.0);
-                        lit = lit.max(fall);
-                    }
-                    let idx = ((lit * (beam.len().saturating_sub(1) as f64)).round() as usize)
-                        .min(beam.len().saturating_sub(1));
-                    let color = if lit < 0.08 { idle } else { beam[idx] };
-                    let scn_id = format!("s{}", tick);
-                    {
-                        let scn = ch.animation.new_scene(scn_id.clone());
-                        scn.add_frame(
-                            ch.input_symbol,
-                            1,
-                            Some(ColorPair {
-                                fg: Some(color),
-                                bg: None,
-                            }),
-                        );
-                    }
-                    ch.animation.activate_scene(&scn_id);
-                    if tick == 0 {
-                        let p = ch.motion.new_path("hold");
-                        p.speed = 0.2;
-                        p.easing = Easing::InOutSine;
-                        p.new_waypoint("h", ch.input_coord);
-                        ch.motion.activate_path("hold");
+                let mut best_t = 0.08f64;
+                let mut best_c = dark;
+                for s in &spots {
+                    let d = coord.manhattan(s.pos);
+                    if d <= s.radius {
+                        let t = 1.0 - (d as f64 / (s.radius as f64 + 0.001));
+                        if t > best_t {
+                            best_t = t;
+                            best_c = s.color;
+                        }
                     }
                 }
+                let pulse = 0.75 + 0.25 * ((f as f64 * 0.25).sin());
+                let c = dim_color(best_c, best_t * pulse);
+                lines[coord.row as usize].push_str(&sgr_fg(c));
+                lines[coord.row as usize].push_str(sym);
+                lines[coord.row as usize].push_str(reset);
+                last_col = coord.column;
             }
-            term.step_all();
-            let raw = term.get_formatted_output_string();
-            frames.push(colorize_frame(&raw, &term, &beam, idle, &spots));
-        }
-        frames
-    }
-}
 
-fn colorize_frame(
-    raw: &str,
-    term: &Terminal,
-    beam: &[Color],
-    idle: Color,
-    spots: &[(f64, f64, f64, f64, f64)],
-) -> String {
-    let mut out = String::new();
-    for (y, line) in raw.lines().enumerate() {
-        for (x, ch) in line.chars().enumerate() {
-            if ch == ' ' {
-                out.push(' ');
-                continue;
+            let mut frame = String::new();
+            for r in 1..=max_row {
+                frame.push_str(&lines[r as usize]);
+                frame.push('\n');
             }
-            let mut lit = 0.0f64;
-            for spot in spots {
-                let d = ((x as f64 - spot.0).powi(2) + (y as f64 - spot.1).powi(2)).sqrt();
-                let fall = (1.0 - (d / spot.4).min(1.0)).max(0.0);
-                lit = lit.max(fall);
-            }
-            let idx = ((lit * (beam.len().saturating_sub(1) as f64)).round() as usize)
-                .min(beam.len().saturating_sub(1));
-            let c = if lit < 0.08 { idle } else { beam[idx] };
-            // prefer engine visual if present
-            let vis = term.get_characters().iter().find(|ec| {
-                ec.current_coord.column == x as i32 && ec.current_coord.row == y as i32
-            });
-            let col = vis
-                .and_then(|ec| {
-                    ec.animation
-                        .current_character_visual
-                        .colors
-                        .and_then(|p| p.fg)
-                })
-                .unwrap_or(c);
-            out.push_str(&format!(
-                "\x1b[38;2;{};{};{}m{}\x1b[0m",
-                col.r, col.g, col.b, ch
-            ));
+            out.push(frame);
         }
-        out.push('\n');
+        out
     }
-    out
 }

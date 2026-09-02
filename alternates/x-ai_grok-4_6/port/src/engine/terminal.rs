@@ -1,62 +1,79 @@
 use crate::engine::canvas::Canvas;
-use crate::engine::character::{CharacterId, EffectCharacter};
+use crate::engine::character::EffectCharacter;
 use crate::utils::geometry::Coord;
 
 #[derive(Clone, Debug)]
 pub struct TerminalConfig {
     pub frame_rate: u32,
-    pub existing_color_handling: String,
+    pub canvas_width: i32,
+    pub canvas_height: i32,
+    pub ignore_terminal_dimensions: bool,
+    pub no_color: bool,
+    pub xterm_color: bool,
 }
 
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
             frame_rate: 60,
-            existing_color_handling: "always".into(),
+            canvas_width: 0,
+            canvas_height: 0,
+            ignore_terminal_dimensions: false,
+            no_color: false,
+            xterm_color: false,
         }
     }
 }
 
-#[derive(Debug)]
 pub struct Terminal {
-    pub canvas: Canvas,
     pub config: TerminalConfig,
+    pub canvas: Canvas,
     characters: Vec<EffectCharacter>,
-    next_id: u32,
 }
 
 impl Terminal {
-    pub fn new(width: usize, height: usize) -> Self {
-        Self {
-            canvas: Canvas::new(width, height),
-            config: TerminalConfig::default(),
-            characters: Vec::new(),
-            next_id: 0,
-        }
-    }
+    pub fn new(input_data: &str, config: TerminalConfig) -> Self {
+        let lines: Vec<&str> = if input_data.is_empty() {
+            vec!["No Input."]
+        } else {
+            input_data.lines().collect()
+        };
+        let text_w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
+        let text_h = lines.len().max(1);
 
-    pub fn from_input(input: &str, width: usize, height: usize) -> Self {
-        let mut term = Self::new(width, height);
-        for (row, line) in input.lines().enumerate() {
-            for (col, ch) in line.chars().enumerate() {
-                if ch != ' ' && ch != '\t' {
-                    let coord = Coord {
-                        column: col as i32,
-                        row: row as i32,
-                    };
-                    term.add_character(ch, coord);
-                }
+        let mut width = if config.canvas_width > 0 {
+            config.canvas_width as usize
+        } else {
+            text_w
+        };
+        let mut height = if config.canvas_height > 0 {
+            config.canvas_height as usize
+        } else {
+            text_h
+        };
+        width = width.max(text_w);
+        height = height.max(text_h);
+
+        let canvas = Canvas::new(width, height, text_w, text_h);
+        let mut characters = Vec::new();
+        let mut id = 0u32;
+        for (row_i, line) in lines.iter().enumerate() {
+            for (col_i, ch) in line.chars().enumerate() {
+                let col = (col_i + 1) as i32;
+                let row = (row_i + 1) as i32;
+                characters.push(EffectCharacter::new(
+                    id,
+                    ch.to_string(),
+                    Coord { column: col, row },
+                ));
+                id += 1;
             }
         }
-        term
-    }
-
-    pub fn add_character(&mut self, symbol: char, coord: Coord) -> CharacterId {
-        let id = CharacterId(self.next_id);
-        self.next_id += 1;
-        self.characters
-            .push(EffectCharacter::new(id, symbol, coord));
-        id
+        Self {
+            config,
+            canvas,
+            characters,
+        }
     }
 
     pub fn get_characters(&self) -> &[EffectCharacter] {
@@ -65,30 +82,5 @@ impl Terminal {
 
     pub fn get_characters_mut(&mut self) -> &mut [EffectCharacter] {
         &mut self.characters
-    }
-
-    pub fn set_character_visibility(&mut self, id: CharacterId, is_visible: bool) {
-        if let Some(ch) = self.characters.iter_mut().find(|c| c.id == id) {
-            ch.is_visible = is_visible;
-        }
-    }
-
-    pub fn get_formatted_output_string(&mut self) -> String {
-        self.canvas.fill(' ');
-        for ch in &self.characters {
-            if ch.is_visible {
-                self.canvas
-                    .set_symbol(ch.current_coord, ch.animation.current_character_visual.symbol);
-            }
-        }
-        self.canvas.render()
-    }
-
-    pub fn step_all(&mut self) {
-        for ch in &mut self.characters {
-            ch.animation.step_animation();
-            ch.motion.move_character();
-            ch.current_coord = ch.motion.current_coord;
-        }
     }
 }

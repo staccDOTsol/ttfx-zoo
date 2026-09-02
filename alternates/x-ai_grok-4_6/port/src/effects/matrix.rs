@@ -1,15 +1,40 @@
 use super::Effect;
-use crate::engine::character::CharacterId;
-use crate::engine::terminal::Terminal;
+use crate::engine::terminal::{Terminal, TerminalConfig};
 use crate::utils::geometry::Coord;
-use crate::utils::graphics::{Color, ColorPair, Gradient};
+use crate::utils::graphics::Color;
 
 const KATAKANA: &[char] = &[
-    'ｱ', 'ｲ', 'ｳ', 'ｴ', 'ｵ', 'ｶ', 'ｷ', 'ｸ', 'ｹ', 'ｺ', 'ｻ', 'ｼ', 'ｽ', 'ｾ', 'ｿ',
-    'ﾀ', 'ﾁ', 'ﾂ', 'ﾃ', 'ﾄ', 'ﾅ', 'ﾆ', 'ﾇ', 'ﾈ', 'ﾉ', 'ﾊ', 'ﾋ', 'ﾌ', 'ﾍ', 'ﾎ',
-    'ﾏ', 'ﾐ', 'ﾑ', 'ﾒ', 'ﾓ', 'ﾔ', 'ﾕ', 'ﾖ', 'ﾗ', 'ﾘ', 'ﾙ', 'ﾚ', 'ﾛ', 'ﾜ', 'ﾝ',
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    'ｱ', 'ｲ', 'ｳ', 'ｴ', 'ｵ', 'ｶ', 'ｷ', 'ｸ', 'ｹ', 'ｺ', 'ｻ', 'ｼ', 'ｽ', 'ｾ', 'ｿ', 'ﾀ', 'ﾁ',
+    'ﾂ', 'ﾃ', 'ﾄ', 'ﾅ', 'ﾆ', 'ﾇ', 'ﾈ', 'ﾉ', 'ﾊ', 'ﾋ', 'ﾌ', 'ﾍ', 'ﾎ', 'ﾏ', 'ﾐ', 'ﾑ', 'ﾒ',
+    'ﾓ', 'ﾔ', 'ﾕ', 'ﾖ', 'ﾗ', 'ﾘ', 'ﾙ', 'ﾚ', 'ﾛ', 'ﾜ', 'ﾝ', '0', '1', '2', '3', '4', '5',
+    '7', '8', '9', 'Z', ':', '.', '"', '=', '*', '+', '-', '<', '>',
 ];
+
+fn sgr_fg(c: Color) -> String {
+    let rgb = c.rgb;
+    let r = ((rgb >> 16) & 0xff) as u8;
+    let g = ((rgb >> 8) & 0xff) as u8;
+    let b = (rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a.rgb >> 16) & 0xff) as f32;
+    let ag = ((a.rgb >> 8) & 0xff) as f32;
+    let ab = (a.rgb & 0xff) as f32;
+    let br = ((b.rgb >> 16) & 0xff) as f32;
+    let bg = ((b.rgb >> 8) & 0xff) as f32;
+    let bb = (b.rgb & 0xff) as f32;
+    let r = (ar + (br - ar) * t) as u32;
+    let g = (ag + (bg - ag) * t) as u32;
+    let bch = (ab + (bb - ab) * t) as u32;
+    Color::new((r << 16) | (g << 8) | bch)
+}
+
+fn glyph(seed: u64) -> char {
+    KATAKANA[(seed as usize) % KATAKANA.len()]
+}
 
 pub struct Matrix;
 
@@ -25,172 +50,111 @@ impl Effect for Matrix {
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let width = input
-            .lines()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(40)
-            .max(1);
-        let height = input.lines().count().max(1);
-        let mut term = Terminal::from_input(input, width, height.max(8));
-
-        let rain_stops = vec![
-            Color::from_hex("00ff00").unwrap_or(Color::rgb(0, 255, 0)),
-            Color::from_hex("006600").unwrap_or(Color::rgb(0, 102, 0)),
-            Color::from_hex("002200").unwrap_or(Color::rgb(0, 34, 0)),
-        ];
-        let rain_grad = Gradient::new(rain_stops, 12);
-        let rain_colors = rain_grad.colors();
-        let head_color = Color::from_hex("ccffcc").unwrap_or(Color::rgb(204, 255, 204));
-        let resolve_color = Color::from_hex("00aa00").unwrap_or(Color::rgb(0, 170, 0));
-
-        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut next_u32 = |s: &mut u64| {
-            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (*s >> 32) as u32
-        };
-
-        let ids: Vec<CharacterId> = term.get_characters().iter().map(|c| c.id).collect();
-        for id in &ids {
-            term.set_character_visibility(*id, true);
+        let term = Terminal::new(input, TerminalConfig::default());
+        let chars = term.get_characters();
+        if chars.is_empty() {
+            return vec!["\x1b[32mNo Input.\x1b[0m\n".to_string()];
         }
 
-        // rain overlay characters per column
-        let mut rain_ids: Vec<CharacterId> = Vec::new();
-        for col in 0..width as i32 {
-            let start_row = -((next_u32(&mut rng) % (height as u32 * 2 + 4)) as i32);
-            let trail = 4 + (next_u32(&mut rng) % 10) as i32;
-            for t in 0..trail {
-                let row = start_row - t;
-                let sym = KATAKANA[(next_u32(&mut rng) as usize) % KATAKANA.len()];
-                let id = term.add_character(sym, Coord::new(col, row));
-                rain_ids.push(id);
-                if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == id) {
-                    let color = if t == 0 {
-                        head_color
+        let max_col = chars.iter().map(|c| c.input_coord.column).max().unwrap_or(1);
+        let max_row = chars.iter().map(|c| c.input_coord.row).max().unwrap_or(1);
+        let width = max_col.max(1) as usize;
+        let height = max_row.max(1) as usize;
+
+        let mut grid: Vec<Vec<char>> = vec![vec![' '; width]; height];
+        for ch in chars {
+            let c = ch.input_coord.column.max(1) as usize - 1;
+            let r = ch.input_coord.row.max(1) as usize - 1;
+            if r < height && c < width {
+                let s = ch.input_symbol.chars().next().unwrap_or(' ');
+                grid[r][c] = s;
+            }
+        }
+
+        let dark = Color::from_hex("#003b00");
+        let mid = Color::from_hex("#00a000");
+        let bright = Color::from_hex("#e0ffe0");
+        let white = Color::from_hex("#ffffff");
+        let final_green = Color::from_hex("#33ff33");
+
+        let n_frames = (height * 3 + 24).max(36);
+        let mut out = Vec::with_capacity(n_frames);
+
+        // rain heads per column: row position (can be off-canvas)
+        let mut heads: Vec<i32> = (0..width)
+            .map(|c| -((c as i32 * 3 + 7) % (height as i32 + 8)))
+            .collect();
+        let trail = (height as i32 / 2).clamp(4, 12);
+
+        for f in 0..n_frames {
+            let settle = (f as f32 / n_frames as f32).clamp(0.0, 1.0);
+            let mut frame = String::from("\x1b[H\x1b[2J");
+            for r in 0..height {
+                for c in 0..width {
+                    let head = heads[c];
+                    let row = r as i32 + 1;
+                    let dist = head - row; // 0 = head, positive = trail above (lower row# if rows grow down)
+                    let input_ch = grid[r][c];
+                    let rain_ch = glyph((f as u64).wrapping_mul(1103515245) ^ ((c as u64) << 8) ^ (r as u64));
+
+                    let (ch, color) = if dist >= 0 && dist <= trail {
+                        let t = dist as f32 / trail as f32;
+                        if dist == 0 {
+                            (rain_ch, white)
+                        } else if settle > 0.55 && input_ch != ' ' {
+                            let reveal = ((settle - 0.55) / 0.45).clamp(0.0, 1.0);
+                            if t > 1.0 - reveal {
+                                (input_ch, lerp_color(mid, final_green, reveal))
+                            } else {
+                                (rain_ch, lerp_color(bright, dark, t))
+                            }
+                        } else {
+                            (rain_ch, lerp_color(bright, dark, t))
+                        }
+                    } else if settle > 0.7 && input_ch != ' ' {
+                        let reveal = ((settle - 0.7) / 0.3).clamp(0.0, 1.0);
+                        (input_ch, lerp_color(dark, final_green, reveal))
                     } else {
-                        rain_colors[(t as usize).min(rain_colors.len().saturating_sub(1))]
+                        (' ', dark)
                     };
-                    let scene = ch.animation.new_scene("rain");
-                    scene.is_looping = true;
-                    for k in 0..6 {
-                        let s = KATAKANA[(next_u32(&mut rng) as usize + k) % KATAKANA.len()];
-                        scene.add_frame(
-                            s,
-                            2 + (k as u32 % 3),
-                            Some(ColorPair {
-                                fg: Some(color),
-                                bg: None,
-                            }),
-                        );
-                    }
-                    ch.animation.activate_scene("rain");
-                    ch.animation.set_appearance(
-                        sym,
-                        Some(color),
-                    );
-                }
-                term.set_character_visibility(id, true);
-            }
-        }
 
-        // resolve scenes on input glyphs
-        for ch in term.get_characters_mut() {
-            if rain_ids.iter().any(|r| *r == ch.id) {
-                continue;
-            }
-            let scene = ch.animation.new_scene("resolve");
-            for i in 0..8 {
-                let s = KATAKANA[(next_u32(&mut rng) as usize + i) % KATAKANA.len()];
-                let c = rain_colors[i % rain_colors.len()];
-                scene.add_frame(
-                    s,
-                    2,
-                    Some(ColorPair {
-                        fg: Some(c),
-                        bg: None,
-                    }),
-                );
-            }
-            scene.add_frame(
-                ch.input_symbol,
-                8,
-                Some(ColorPair {
-                    fg: Some(resolve_color),
-                    bg: None,
-                }),
-            );
-            ch.animation.activate_scene("resolve");
-        }
-
-        let mut frames = Vec::new();
-        let total = (height as i32 + 28).max(40) as usize;
-        for tick in 0..total {
-            // advance rain downward
-            for id in &rain_ids {
-                if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                    ch.motion.current_coord.row += 1;
-                    if ch.motion.current_coord.row > height as i32 + 2 {
-                        ch.motion.current_coord.row = -((next_u32(&mut rng) % 8) as i32);
-                    }
-                    ch.current_coord = ch.motion.current_coord;
-                    let col_idx = (tick + ch.id.0 as usize) % rain_colors.len();
-                    let fg = if (ch.current_coord.row + tick as i32) % 7 == 0 {
-                        head_color
+                    if ch == ' ' {
+                        frame.push(' ');
                     } else {
-                        rain_colors[col_idx]
-                    };
-                    ch.animation.set_appearance(
-                        KATAKANA[(next_u32(&mut rng) as usize) % KATAKANA.len()],
-                        Some(fg),
-                    );
-                }
-            }
-
-            term.step_all();
-
-            // paint with SGR
-            let mut out = String::new();
-            let w = term.canvas.width;
-            let h = term.canvas.height;
-            let mut grid: Vec<Vec<(char, Option<Color>)>> =
-                vec![vec![(' ', None); w]; h];
-            for ch in term.get_characters() {
-                if !ch.is_visible {
-                    continue;
-                }
-                let x = ch.current_coord.column;
-                let y = ch.current_coord.row;
-                if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
-                    let sym = ch.animation.current_character_visual.symbol;
-                    let fg = ch
-                        .animation
-                        .current_character_visual
-                        .colors
-                        .and_then(|p| p.fg)
-                        .or_else(|| ch.colors.and_then(|p| p.fg));
-                    grid[y as usize][x as usize] = (sym, fg);
-                }
-            }
-            for row in grid {
-                for (sym, fg) in row {
-                    if let Some(c) = fg {
-                        out.push_str(&format!(
-                            "\x1b[38;2;{};{};{}m{}\x1b[0m",
-                            c.r, c.g, c.b, sym
-                        ));
-                    } else if sym != ' ' {
-                        out.push_str("\x1b[32m");
-                        out.push(sym);
-                        out.push_str("\x1b[0m");
-                    } else {
-                        out.push(' ');
+                        frame.push_str(&sgr_fg(color));
+                        frame.push(ch);
+                        frame.push_str("\x1b[0m");
                     }
+                    let _ = Coord::new(c as i32 + 1, r as i32 + 1);
                 }
-                out.push('\n');
+                frame.push('\n');
             }
-            frames.push(out);
+            out.push(frame);
+            for (c, h) in heads.iter_mut().enumerate() {
+                let speed = 1 + ((c * 17 + f) % 2);
+                *h += speed as i32;
+                if *h > height as i32 + trail + 4 {
+                    *h = -((f as i32 + c as i32 * 5) % 6);
+                }
+            }
         }
-        frames
+
+        // hold final resolved text
+        let mut last = String::from("\x1b[H\x1b[2J");
+        for r in 0..height {
+            for c in 0..width {
+                let ch = grid[r][c];
+                if ch == ' ' {
+                    last.push(' ');
+                } else {
+                    last.push_str(&sgr_fg(final_green));
+                    last.push(ch);
+                    last.push_str("\x1b[0m");
+                }
+            }
+            last.push('\n');
+        }
+        out.push(last);
+        out
     }
 }

@@ -1,6 +1,5 @@
 use super::Effect;
-use crate::engine::terminal::Terminal;
-use crate::utils::geometry::{find_coords_on_circle, Coord};
+use crate::engine::terminal::{Terminal, TerminalConfig};
 use crate::utils::graphics::{Color, ColorPair, Gradient};
 
 pub struct Rings;
@@ -11,156 +10,122 @@ impl Rings {
     }
 }
 
+fn sgr_fg(c: Color) -> String {
+    let r = ((c.rgb >> 16) & 0xff) as u8;
+    let g = ((c.rgb >> 8) & 0xff) as u8;
+    let b = (c.rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m")
+}
+
+fn lerp_color(stops: &[Color], t: f64) -> Color {
+    if stops.is_empty() {
+        return Color::new(0xffffff);
+    }
+    if stops.len() == 1 {
+        return stops[0];
+    }
+    let t = t.clamp(0.0, 1.0);
+    let n = (stops.len() - 1) as f64;
+    let x = t * n;
+    let i = (x.floor() as usize).min(stops.len() - 2);
+    let f = x - i as f64;
+    let a = stops[i].rgb;
+    let b = stops[i + 1].rgb;
+    let mix = |ca: u32, cb: u32| -> u32 {
+        let ca = ca as f64;
+        let cb = cb as f64;
+        (ca + (cb - ca) * f).round() as u32
+    };
+    let r = mix((a >> 16) & 0xff, (b >> 16) & 0xff);
+    let g = mix((a >> 8) & 0xff, (b >> 8) & 0xff);
+    let bl = mix(a & 0xff, b & 0xff);
+    Color::new((r << 16) | (g << 8) | bl)
+}
+
+fn dist_from_center(col: i32, row: i32, cx: f64, cy: f64) -> f64 {
+    let dx = col as f64 - cx;
+    let dy = (row as f64 - cy) * 0.5;
+    (dx * dx + dy * dy).sqrt()
+}
+
 impl Effect for Rings {
     fn name(&self) -> &str {
         "rings"
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let mut width = 40usize;
-        let mut height = 12usize;
-        for (i, line) in input.lines().enumerate() {
-            width = width.max(line.chars().count().max(1));
-            height = height.max(i + 1);
-        }
-        height = height.max(1);
-        let mut term = Terminal::from_input(input, width, height);
-        if term.get_characters().is_empty() {
-            return vec!["\n".to_string()];
+        let term = Terminal::new(input, TerminalConfig::default());
+        let chars = term.get_characters();
+        if chars.is_empty() {
+            return vec!["\x1b[38;2;80;160;255m \x1b[0m".to_string()];
         }
 
-        let palette = Gradient::new(
+        let max_col = chars.iter().map(|c| c.input_coord.column).max().unwrap_or(1);
+        let max_row = chars.iter().map(|c| c.input_coord.row).max().unwrap_or(1);
+        let cx = (max_col as f64 + 1.0) / 2.0;
+        let cy = (max_row as f64 + 1.0) / 2.0;
+        let max_r = dist_from_center(1, 1, cx, cy)
+            .max(dist_from_center(max_col, 1, cx, cy))
+            .max(dist_from_center(1, max_row, cx, cy))
+            .max(dist_from_center(max_col, max_row, cx, cy))
+            .max(1.0);
+
+        let gradient = Gradient::new(
             vec![
-                Color::from_hex("ff0000").unwrap_or(Color::rgb(255, 0, 0)),
-                Color::from_hex("ffaa00").unwrap_or(Color::rgb(255, 170, 0)),
-                Color::from_hex("00ff88").unwrap_or(Color::rgb(0, 255, 136)),
-                Color::from_hex("4488ff").unwrap_or(Color::rgb(68, 136, 255)),
+                Color::from_hex("#0d1b2a"),
+                Color::from_hex("#1b263b"),
+                Color::from_hex("#415a77"),
+                Color::from_hex("#778da9"),
+                Color::from_hex("#e0e1dd"),
+                Color::from_hex("#48cae4"),
+                Color::from_hex("#0077b6"),
+                Color::from_hex("#90e0ef"),
             ],
             24,
-        )
-        .colors();
+        );
 
-        let cx = (width as i32) / 2;
-        let cy = (height as i32) / 2;
-        let center = Coord::new(cx, cy);
-        let n = term.get_characters().len();
-        let ring_gap = 3i32;
-        let max_r = cx.max(cy).max(2);
+        let n_frames = 48usize;
+        let mut out = Vec::with_capacity(n_frames);
 
-        let mut ring_slots: Vec<Vec<Coord>> = Vec::new();
-        for r in (1..=max_r).step_by(ring_gap as usize) {
-            let count = (7 * r as usize).max(8);
-            ring_slots.push(find_coords_on_circle(center, r, count));
-        }
-        if ring_slots.is_empty() {
-            ring_slots.push(vec![center]);
-        }
+        for f in 0..n_frames {
+            let phase = f as f64 / n_frames as f64;
+            let mut grid: Vec<Vec<(char, ColorPair)>> =
+                vec![vec![(' ', ColorPair::default()); max_col as usize]; max_row as usize];
 
-        let ids: Vec<_> = term.get_characters().iter().map(|c| c.id).collect();
-        for (i, id) in ids.iter().enumerate() {
-            let ring = &ring_slots[i % ring_slots.len()];
-            let start = ring[i % ring.len()];
-            if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                ch.motion.current_coord = start;
-                ch.current_coord = start;
-                let color = palette[i % palette.len()];
-                let scn = ch.animation.new_scene("spin");
-                scn.is_looping = true;
-                scn.add_frame(
-                    ch.input_symbol,
-                    2,
-                    Some(ColorPair {
-                        fg: Some(color),
-                        bg: None,
-                    }),
-                );
-                ch.animation.activate_scene("spin");
-                let home = ch.animation.new_scene("home");
-                home.add_frame(
-                    ch.input_symbol,
-                    8,
-                    Some(ColorPair {
-                        fg: Some(palette[(i + 8) % palette.len()]),
-                        bg: None,
-                    }),
-                );
-                let p = ch.motion.new_path("orbit");
-                p.speed = 0.35;
-                p.new_waypoint("o", start);
-                let hp = ch.motion.new_path("home");
-                hp.speed = 0.55;
-                hp.easing = crate::utils::easing::Easing::OutQuad;
-                let dest = ch.input_coord;
-                hp.new_waypoint("h", dest);
-            }
-            term.set_character_visibility(*id, true);
-            if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                ch.motion.activate_path("orbit");
-            }
-        }
-
-        let mut out = Vec::new();
-        let spin_frames = 36usize;
-        for tick in 0..spin_frames {
-            for (i, id) in ids.iter().enumerate() {
-                let ring = &ring_slots[i % ring_slots.len()];
-                let idx = (i + tick) % ring.len();
-                let pos = ring[idx];
-                if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                    ch.motion.current_coord = pos;
-                    ch.current_coord = pos;
+            for ch in chars {
+                let col = ch.input_coord.column;
+                let row = ch.input_coord.row;
+                if col < 1 || row < 1 {
+                    continue;
+                }
+                let r = dist_from_center(col, row, cx, cy);
+                let rings = (r / max_r) * 6.0 + phase * 6.0;
+                let wave = ((rings * std::f64::consts::TAU).sin() + 1.0) * 0.5;
+                let t = ((r / max_r) + phase).fract();
+                let color = lerp_color(&gradient.stops, t * 0.7 + wave * 0.3);
+                let pair = ColorPair::fg(color);
+                let gi = (row - 1) as usize;
+                let gj = (col - 1) as usize;
+                if gi < grid.len() && gj < grid[gi].len() {
+                    let sym = ch.input_symbol.chars().next().unwrap_or(' ');
+                    grid[gi][gj] = (sym, pair);
                 }
             }
-            term.step_all();
-            out.push(paint(&term, &palette));
+
+            let mut frame = String::new();
+            for line in &grid {
+                for (sym, pair) in line {
+                    if let Some(fg) = pair.fg {
+                        frame.push_str(&sgr_fg(fg));
+                    }
+                    frame.push(*sym);
+                    frame.push_str("\x1b[0m");
+                }
+                frame.push('\n');
+            }
+            out.push(frame);
         }
 
-        for id in &ids {
-            if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                ch.animation.activate_scene("home");
-                ch.motion.activate_path("home");
-            }
-        }
-        for _ in 0..28 {
-            term.step_all();
-            out.push(paint(&term, &palette));
-        }
         out
     }
-}
-
-fn paint(term: &Terminal, palette: &[Color]) -> String {
-    let w = term.canvas.width;
-    let h = term.canvas.height;
-    let mut grid = vec![vec![' '; w]; h];
-    let mut cols = vec![vec![None; w]; h];
-    for (i, ch) in term.get_characters().iter().enumerate() {
-        if !ch.is_visible {
-            continue;
-        }
-        let x = ch.current_coord.column;
-        let y = ch.current_coord.row;
-        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
-            let c = ch
-                .animation
-                .current_character_visual
-                .colors
-                .and_then(|p| p.fg)
-                .unwrap_or(palette[i % palette.len()]);
-            grid[y as usize][x as usize] = ch.animation.current_character_visual.symbol;
-            cols[y as usize][x as usize] = Some(c);
-        }
-    }
-    let mut s = String::new();
-    for y in 0..h {
-        for x in 0..w {
-            if let Some(c) = cols[y][x] {
-                s.push_str(&format!("\x1b[38;2;{};{};{}m{}\x1b[0m", c.r, c.g, c.b, grid[y][x]));
-            } else {
-                s.push(grid[y][x]);
-            }
-        }
-        s.push('\n');
-    }
-    s
 }

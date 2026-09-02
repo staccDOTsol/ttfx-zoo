@@ -1,140 +1,120 @@
-use crate::utils::graphics::{Color, ColorPair};
-
-#[derive(Clone, Debug, Default)]
-pub struct CharacterVisual {
-    pub symbol: char,
-    pub bold: bool,
-    pub dim: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub blink: bool,
-    pub reverse: bool,
-    pub hidden: bool,
-    pub strike: bool,
-    pub colors: Option<ColorPair>,
-}
-
-impl CharacterVisual {
-    pub fn format_symbol(&self) -> String {
-        self.symbol.to_string()
-    }
-}
+use crate::utils::graphics::ColorPair;
 
 #[derive(Clone, Debug)]
 pub struct Frame {
-    pub visual: CharacterVisual,
+    pub symbol: String,
     pub duration: u32,
-    remaining: u32,
-}
-
-impl Frame {
-    pub fn new(visual: CharacterVisual, duration: u32) -> Self {
-        Self {
-            visual,
-            duration: duration.max(1),
-            remaining: duration.max(1),
-        }
-    }
+    pub colors: ColorPair,
 }
 
 #[derive(Clone, Debug)]
 pub struct Scene {
-    pub id: String,
-    pub frames: Vec<Frame>,
+    pub scene_id: String,
     pub is_looping: bool,
-    index: usize,
+    pub frames: Vec<Frame>,
+    pub frame_index: usize,
+    pub hold: u32,
+    pub complete: bool,
 }
 
 impl Scene {
-    pub fn new(id: impl Into<String>) -> Self {
+    pub fn new(scene_id: impl Into<String>) -> Self {
         Self {
-            id: id.into(),
-            frames: Vec::new(),
+            scene_id: scene_id.into(),
             is_looping: false,
-            index: 0,
+            frames: Vec::new(),
+            frame_index: 0,
+            hold: 0,
+            complete: false,
         }
     }
 
-    pub fn add_frame(&mut self, symbol: char, duration: u32, colors: Option<ColorPair>) {
-        let visual = CharacterVisual {
-            symbol,
+    pub fn add_frame(&mut self, symbol: impl Into<String>, duration: u32, colors: ColorPair) {
+        self.frames.push(Frame {
+            symbol: symbol.into(),
+            duration,
             colors,
-            ..Default::default()
-        };
-        self.frames.push(Frame::new(visual, duration));
+        });
     }
 
-    pub fn step(&mut self) -> Option<&CharacterVisual> {
+    pub fn step(&mut self) {
         if self.frames.is_empty() {
-            return None;
+            self.complete = true;
+            return;
         }
-        let frame = &mut self.frames[self.index];
-        if frame.remaining > 0 {
-            frame.remaining -= 1;
+        if self.hold == 0 {
+            self.hold = self.frames[self.frame_index].duration.max(1);
         }
-        if frame.remaining == 0 {
-            frame.remaining = frame.duration;
-            if self.index + 1 < self.frames.len() {
-                self.index += 1;
+        if self.hold > 0 {
+            self.hold -= 1;
+        }
+        if self.hold == 0 {
+            if self.frame_index + 1 < self.frames.len() {
+                self.frame_index += 1;
+                self.hold = self.frames[self.frame_index].duration.max(1);
             } else if self.is_looping {
-                self.index = 0;
+                self.frame_index = 0;
+                self.hold = self.frames[0].duration.max(1);
+            } else {
+                self.complete = true;
             }
         }
-        Some(&self.frames[self.index].visual)
+    }
+
+    pub fn current_symbol(&self) -> &str {
+        self.frames
+            .get(self.frame_index)
+            .map(|f| f.symbol.as_str())
+            .unwrap_or("")
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Animation {
-    pub active_scene: Option<String>,
-    pub current_character_visual: CharacterVisual,
-    scenes: Vec<Scene>,
+    pub no_color: bool,
+    pub use_xterm_colors: bool,
+    pub scenes: Vec<Scene>,
+    pub active_scene: Option<usize>,
+    pub current_symbol: String,
 }
 
 impl Animation {
-    pub fn new(symbol: char) -> Self {
+    pub fn new(symbol: String) -> Self {
         Self {
-            active_scene: None,
-            current_character_visual: CharacterVisual {
-                symbol,
-                ..Default::default()
-            },
+            no_color: false,
+            use_xterm_colors: false,
             scenes: Vec::new(),
+            active_scene: None,
+            current_symbol: symbol,
         }
     }
 
-    pub fn new_scene(&mut self, id: impl Into<String>) -> &mut Scene {
-        self.scenes.push(Scene::new(id));
-        self.scenes.last_mut().unwrap()
+    pub fn new_scene(&mut self, scene_id: impl Into<String>) -> &mut Scene {
+        self.scenes.push(Scene::new(scene_id));
+        let i = self.scenes.len() - 1;
+        &mut self.scenes[i]
     }
 
-    pub fn query_scene(&self, id: &str) -> Option<&Scene> {
-        self.scenes.iter().find(|s| s.id == id)
-    }
-
-    pub fn activate_scene(&mut self, id: &str) {
-        if self.scenes.iter().any(|s| s.id == id) {
-            self.active_scene = Some(id.to_string());
-        }
-    }
-
-    pub fn set_appearance(&mut self, symbol: char, color: Option<Color>) {
-        self.current_character_visual.symbol = symbol;
-        if let Some(c) = color {
-            self.current_character_visual.colors = Some(ColorPair {
-                fg: Some(c),
-                bg: None,
-            });
+    pub fn activate_scene(&mut self, index: usize) {
+        if index < self.scenes.len() {
+            self.active_scene = Some(index);
+            self.scenes[index].complete = false;
+            self.scenes[index].frame_index = 0;
+            self.scenes[index].hold = 0;
         }
     }
 
     pub fn step_animation(&mut self) {
-        if let Some(id) = self.active_scene.clone() {
-            if let Some(scene) = self.scenes.iter_mut().find(|s| s.id == id) {
-                if let Some(vis) = scene.step() {
-                    self.current_character_visual = vis.clone();
-                }
-            }
+        if let Some(i) = self.active_scene {
+            self.scenes[i].step();
+            self.current_symbol = self.scenes[i].current_symbol().to_string();
+        }
+    }
+
+    pub fn active_scene_is_complete(&self) -> bool {
+        match self.active_scene {
+            Some(i) => self.scenes.get(i).map(|s| s.complete).unwrap_or(true),
+            None => true,
         }
     }
 }

@@ -1,7 +1,6 @@
 use super::Effect;
-use crate::engine::terminal::Terminal;
-use crate::utils::geometry::Coord;
-use crate::utils::graphics::{Color, ColorPair, Gradient};
+use crate::engine::terminal::{Terminal, TerminalConfig};
+use crate::utils::graphics::{Color, ColorPair};
 
 pub struct Synthgrid;
 
@@ -11,15 +10,12 @@ impl Synthgrid {
     }
 }
 
-fn sgr(c: Color) -> String {
-    format!("\x1b[38;2;{};{};{}m", c.r, c.g, c.b)
+fn sgr(c: Color, ch: char) -> String {
+    let r = ((c.rgb >> 16) & 0xff) as u8;
+    let g = ((c.rgb >> 8) & 0xff) as u8;
+    let b = (c.rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m{ch}\x1b[0m")
 }
-
-fn sgr_bg(c: Color) -> String {
-    format!("\x1b[48;2;{};{};{}m", c.r, c.g, c.b)
-}
-
-const RESET: &str = "\x1b[0m";
 
 impl Effect for Synthgrid {
     fn name(&self) -> &str {
@@ -27,177 +23,75 @@ impl Effect for Synthgrid {
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let lines: Vec<&str> = input.lines().collect();
-        let height = lines.len().max(1);
-        let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
-        let mut term = Terminal::from_input(input, width, height);
-
-        let grid_stops = vec![
-            Color::from_hex("f72585").unwrap_or(Color::rgb(247, 37, 133)),
-            Color::from_hex("7209b7").unwrap_or(Color::rgb(114, 9, 183)),
-            Color::from_hex("3a0ca3").unwrap_or(Color::rgb(58, 12, 163)),
-            Color::from_hex("4361ee").unwrap_or(Color::rgb(67, 97, 238)),
-            Color::from_hex("4cc9f0").unwrap_or(Color::rgb(76, 201, 240)),
-        ];
-        let grid_grad = Gradient::new(grid_stops, (width + height).max(8));
-        let grid_colors = grid_grad.colors();
-
-        let text_stops = vec![
-            Color::from_hex("ff006e").unwrap_or(Color::rgb(255, 0, 110)),
-            Color::from_hex("8338ec").unwrap_or(Color::rgb(131, 56, 236)),
-            Color::from_hex("3a86ff").unwrap_or(Color::rgb(58, 134, 255)),
-        ];
-        let text_grad = Gradient::new(text_stops, width.max(4));
-        let text_colors = text_grad.colors();
-
-        let ids: Vec<_> = term.get_characters().iter().map(|c| c.id).collect();
-        for id in &ids {
-            term.set_character_visibility(*id, false);
+        let term = Terminal::new(input, TerminalConfig::default());
+        let chars = term.get_characters();
+        if chars.is_empty() {
+            return vec!["\x1b[38;2;255;0;255m \x1b[0m".to_string()];
         }
 
-        let mut frames = Vec::new();
-        let w = width as i32;
-        let h = height as i32;
+        let max_col = chars.iter().map(|c| c.input_coord.column).max().unwrap_or(1);
+        let max_row = chars.iter().map(|c| c.input_coord.row).max().unwrap_or(1);
 
-        // Sweep horizontal grid lines
-        for row in 0..h {
-            let color = grid_colors[(row as usize) % grid_colors.len().max(1)];
-            let mut line = String::new();
-            for col in 0..w {
-                line.push_str(&sgr(color));
-                line.push_str(&sgr_bg(Color::rgb(
-                    color.r / 6,
-                    color.g / 6,
-                    color.b / 6,
-                )));
-                line.push(if col % 4 == 0 { '│' } else { '─' });
-                line.push_str(RESET);
+        let stops = [
+            Color::from_hex("ff00ff"),
+            Color::from_hex("00ffff"),
+            Color::from_hex("7b2cbf"),
+            Color::from_hex("ff6d00"),
+            Color::from_hex("4361ee"),
+        ];
+        let grid_sym = ['┼', '─', '│', '░', '▒'];
+
+        let mut frames: Vec<String> = Vec::new();
+        let n_grid = 12u32;
+        for t in 0..n_grid {
+            let mut lines: Vec<String> = (0..max_row).map(|_| String::new()).collect();
+            for r in 1..=max_row {
+                let mut line = String::new();
+                for c in 1..=max_col {
+                    let pulse = ((t as i32 + r + c) as usize) % stops.len();
+                    let col = stops[pulse];
+                    let ch = grid_sym[((t as i32 + r * 3 + c) as usize) % grid_sym.len()];
+                    line.push_str(&sgr(col, ch));
+                }
+                lines[(r - 1) as usize] = line;
             }
-            line.push('\n');
-            let mut frame = String::new();
-            for r in 0..h {
-                if r == row {
-                    frame.push_str(&line);
+            frames.push(lines.join("\n") + "\n");
+        }
+
+        let n_reveal = 16u32;
+        for t in 0..=n_reveal {
+            let mut grid: Vec<Vec<String>> = (0..max_row)
+                .map(|_| (0..max_col).map(|_| " ".to_string()).collect())
+                .collect();
+            for ch in chars {
+                let r = (ch.input_coord.row - 1) as usize;
+                let c = (ch.input_coord.column - 1) as usize;
+                if r >= grid.len() || c >= grid[r].len() {
+                    continue;
+                }
+                let dist = ch.input_coord.column + ch.input_coord.row;
+                let thresh = (t as i32 * (max_col + max_row)) / n_reveal as i32;
+                let pulse = ((t as i32 + ch.input_coord.row + ch.input_coord.column) as usize)
+                    % stops.len();
+                let color = stops[pulse];
+                let pair = ColorPair::fg(color);
+                let _ = pair;
+                let glyph = ch.input_symbol.chars().next().unwrap_or(' ');
+                if dist <= thresh {
+                    grid[r][c] = sgr(color, glyph);
                 } else {
-                    frame.push_str(&" ".repeat(width));
-                    frame.push('\n');
+                    let gch = grid_sym[((t as usize) + r + c) % grid_sym.len()];
+                    grid[r][c] = sgr(stops[(pulse + 1) % stops.len()], gch);
                 }
             }
-            frames.push(frame);
-        }
-
-        // Sweep vertical grid
-        for col in 0..w {
-            let color = grid_colors[(col as usize) % grid_colors.len().max(1)];
-            let mut frame = String::new();
-            for row in 0..h {
-                for c in 0..w {
-                    if c == col {
-                        frame.push_str(&sgr(color));
-                        frame.push('│');
-                        frame.push_str(RESET);
-                    } else if row % 3 == 0 {
-                        let gc = grid_colors[(c as usize) % grid_colors.len().max(1)];
-                        frame.push_str(&sgr(gc));
-                        frame.push('·');
-                        frame.push_str(RESET);
-                    } else {
-                        frame.push(' ');
-                    }
+            let mut out = String::new();
+            for row in &grid {
+                for cell in row {
+                    out.push_str(cell);
                 }
-                frame.push('\n');
+                out.push('\n');
             }
-            frames.push(frame);
-        }
-
-        // Reveal input characters along a center-out synth grid
-        for id in &ids {
-            term.set_character_visibility(*id, true);
-            if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                let idx = (ch.input_coord.column.max(0) as usize) % text_colors.len().max(1);
-                let fg = text_colors[idx];
-                let scn = ch.animation.new_scene("synth");
-                scn.add_frame(
-                    ch.input_symbol,
-                    2,
-                    Some(ColorPair {
-                        fg: Some(fg),
-                        bg: None,
-                    }),
-                );
-                ch.animation.activate_scene("synth");
-                ch.animation.set_appearance(ch.input_symbol, Some(fg));
-            }
-        }
-
-        let reveal_steps = (width.max(height) + 4).min(48);
-        for step in 0..reveal_steps {
-            term.step_all();
-            let mut frame = String::new();
-            for row in 0..h {
-                for col in 0..w {
-                    let coord = Coord::new(col, row);
-                    let mut painted = false;
-                    for ch in term.get_characters() {
-                        if ch.is_visible && ch.current_coord == coord {
-                            let idx = (col as usize + step) % text_colors.len().max(1);
-                            let fg = text_colors[idx];
-                            let pulse = grid_colors[step % grid_colors.len().max(1)];
-                            frame.push_str(&sgr(fg));
-                            if step < 6 {
-                                frame.push_str(&sgr_bg(Color::rgb(
-                                    pulse.r / 5,
-                                    pulse.g / 5,
-                                    pulse.b / 5,
-                                )));
-                            }
-                            frame.push(ch.animation.current_character_visual.symbol);
-                            frame.push_str(RESET);
-                            painted = true;
-                            break;
-                        }
-                    }
-                    if !painted {
-                        if row % 3 == 0 || col % 4 == 0 {
-                            let gc = grid_colors
-                                [((row + col + step as i32) as usize) % grid_colors.len().max(1)];
-                            frame.push_str(&sgr(Color::rgb(gc.r / 3, gc.g / 3, gc.b / 3)));
-                            frame.push(if row % 3 == 0 { '─' } else { '│' });
-                            frame.push_str(RESET);
-                        } else {
-                            frame.push(' ');
-                        }
-                    }
-                }
-                frame.push('\n');
-            }
-            frames.push(frame);
-        }
-
-        // Final hold: fully styled input
-        for _ in 0..4 {
-            let mut frame = String::new();
-            for row in 0..h {
-                for col in 0..w {
-                    let coord = Coord::new(col, row);
-                    let mut painted = false;
-                    for ch in term.get_characters() {
-                        if ch.input_coord == coord {
-                            let idx = (col as usize) % text_colors.len().max(1);
-                            frame.push_str(&sgr(text_colors[idx]));
-                            frame.push(ch.input_symbol);
-                            frame.push_str(RESET);
-                            painted = true;
-                            break;
-                        }
-                    }
-                    if !painted {
-                        frame.push(' ');
-                    }
-                }
-                frame.push('\n');
-            }
-            frames.push(frame);
+            frames.push(out);
         }
 
         frames

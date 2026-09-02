@@ -1,12 +1,6 @@
 use super::Effect;
-use crate::engine::character::{CharacterId, EffectCharacter};
-use crate::engine::terminal::Terminal;
-use crate::utils::graphics::{Color, ColorPair, Gradient};
-
-const CIPHER: &[char] = &[
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-    'A', 'B', 'C', 'D', 'E', 'F', '@', '#', '$', '%', '&', '*', '+', '=', '?',
-];
+use crate::engine::terminal::{Terminal, TerminalConfig};
+use crate::utils::graphics::{Color, ColorPair};
 
 pub struct Decrypt;
 
@@ -16,151 +10,104 @@ impl Decrypt {
     }
 }
 
+const CIPHER: &[char] = &[
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    '!', '@', '#', '$', '%', '&', '*', '+', '=', '?',
+];
+
+fn sgr_fg(color: Color, ch: char) -> String {
+    let r = ((color.rgb >> 16) & 0xff) as u8;
+    let g = ((color.rgb >> 8) & 0xff) as u8;
+    let b = (color.rgb & 0xff) as u8;
+    format!("\x1b[38;2;{r};{g};{b}m{ch}\x1b[0m")
+}
+
+fn lerp_color(a: Color, b: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a.rgb >> 16) & 0xff) as f64;
+    let ag = ((a.rgb >> 8) & 0xff) as f64;
+    let ab = (a.rgb & 0xff) as f64;
+    let br = ((b.rgb >> 16) & 0xff) as f64;
+    let bg = ((b.rgb >> 8) & 0xff) as f64;
+    let bb = (b.rgb & 0xff) as f64;
+    let r = (ar + (br - ar) * t) as u32;
+    let g = (ag + (bg - ag) * t) as u32;
+    let bl = (ab + (bb - ab) * t) as u32;
+    Color::new((r << 16) | (g << 8) | bl)
+}
+
 impl Effect for Decrypt {
     fn name(&self) -> &str {
         "decrypt"
     }
 
     fn frames(&self, input: &str) -> Vec<String> {
-        let lines: Vec<&str> = if input.is_empty() {
-            vec![""]
-        } else {
-            input.lines().collect()
-        };
-        let height = lines.len().max(1);
-        let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
-
-        let mut term = Terminal::from_input(input, width, height);
-        let ids: Vec<CharacterId> = term.get_characters().iter().map(|c| c.id).collect();
-        if ids.is_empty() {
-            return vec![String::new()];
+        let term = Terminal::new(input, TerminalConfig::default());
+        let chars = term.get_characters();
+        if chars.is_empty() {
+            return vec![];
         }
 
-        let cipher_stops = vec![
-            Color::from_hex("00ff00").unwrap_or(Color::rgb(0, 255, 0)),
-            Color::from_hex("88ff88").unwrap_or(Color::rgb(136, 255, 136)),
-            Color::from_hex("003300").unwrap_or(Color::rgb(0, 51, 0)),
-        ];
-        let cipher_grad = Gradient::new(cipher_stops, 12);
-        let cipher_colors = cipher_grad.colors();
+        let max_col = chars.iter().map(|c| c.input_coord.column).max().unwrap_or(1);
+        let max_row = chars.iter().map(|c| c.input_coord.row).max().unwrap_or(1);
 
-        let final_stops = vec![
-            Color::from_hex("00aa00").unwrap_or(Color::rgb(0, 170, 0)),
-            Color::from_hex("ffffff").unwrap_or(Color::rgb(255, 255, 255)),
-        ];
-        let final_grad = Gradient::new(final_stops, 8);
-        let final_colors = final_grad.colors();
+        let cipher_color = Color::from_hex("00ff41");
+        let mid_color = Color::from_hex("88ff88");
+        let final_color = Color::from_hex("ffffff");
+        let _pair = ColorPair::fg(cipher_color);
 
-        for ch in term.get_characters_mut() {
-            let id_n = ch.id.0 as usize;
-            let mut scramble = ch.animation.new_scene("scramble");
-            scramble.is_looping = true;
-            for k in 0..16 {
-                let sym = CIPHER[(id_n + k * 7) % CIPHER.len()];
-                let col = cipher_colors[(id_n + k) % cipher_colors.len()];
-                scramble.add_frame(
-                    sym,
-                    1,
-                    Some(ColorPair {
-                        fg: Some(col),
-                        bg: None,
-                    }),
-                );
-            }
-            let mut settle = ch.animation.new_scene("settle");
-            for (k, col) in final_colors.iter().enumerate() {
-                let sym = if k + 1 == final_colors.len() {
-                    ch.input_symbol
+        let n = chars.len();
+        let scramble_frames = 18usize;
+        let reveal_frames = n.max(1);
+        let total = scramble_frames + reveal_frames + 4;
+
+        let mut out = Vec::with_capacity(total);
+        for f in 0..total {
+            let mut grid: Vec<Vec<String>> =
+                vec![vec![" ".to_string(); max_col as usize]; max_row as usize];
+
+            let revealed = if f < scramble_frames {
+                0
+            } else {
+                ((f - scramble_frames) * n / reveal_frames.max(1)).min(n)
+            };
+
+            for (i, ch) in chars.iter().enumerate() {
+                let col = (ch.input_coord.column - 1) as usize;
+                let row = (ch.input_coord.row - 1) as usize;
+                if row >= grid.len() || col >= grid[row].len() {
+                    continue;
+                }
+                let orig = ch.input_symbol.chars().next().unwrap_or(' ');
+                if orig == ' ' {
+                    grid[row][col] = " ".to_string();
+                    continue;
+                }
+                let cell = if i < revealed {
+                    let t = ((f.saturating_sub(scramble_frames + i)) as f64 / 6.0).clamp(0.0, 1.0);
+                    let c = lerp_color(mid_color, final_color, t);
+                    sgr_fg(c, orig)
                 } else {
-                    CIPHER[(id_n + k * 3) % CIPHER.len()]
+                    let idx = (i * 17 + f * 13) % CIPHER.len();
+                    let pulse = ((f + i) % 8) as f64 / 7.0;
+                    let c = lerp_color(cipher_color, mid_color, pulse);
+                    sgr_fg(c, CIPHER[idx])
                 };
-                settle.add_frame(
-                    sym,
-                    2,
-                    Some(ColorPair {
-                        fg: Some(*col),
-                        bg: None,
-                    }),
-                );
+                grid[row][col] = cell;
             }
-            ch.animation.activate_scene("scramble");
-            ch.is_visible = true;
-        }
 
-        let n = ids.len();
-        let scramble_frames = 18 + (n / 4).min(40);
-        let reveal_stagger = 2usize;
-
-        let mut out = Vec::new();
-        for f in 0..scramble_frames {
-            term.step_all();
-            out.push(render_ansi(&term));
-            let _ = f;
-        }
-
-        for (i, id) in ids.iter().enumerate() {
-            if let Some(ch) = term.get_characters_mut().iter_mut().find(|c| c.id == *id) {
-                ch.animation.activate_scene("settle");
+            let mut frame = String::new();
+            for (ri, line) in grid.iter().enumerate() {
+                for cell in line {
+                    frame.push_str(cell);
+                }
+                if ri + 1 < grid.len() {
+                    frame.push('\n');
+                }
             }
-            for _ in 0..reveal_stagger {
-                term.step_all();
-                out.push(render_ansi(&term));
-            }
-            let _ = i;
-        }
-
-        for _ in 0..12 {
-            term.step_all();
-            out.push(render_ansi(&term));
-        }
-
-        if out.is_empty() {
-            out.push(render_ansi(&term));
+            frame.push('\n');
+            out.push(frame);
         }
         out
     }
 }
-
-fn sgr(c: Color) -> String {
-    format!("\x1b[38;2;{};{};{}m", c.r, c.g, c.b)
-}
-
-fn render_ansi(term: &Terminal) -> String {
-    let w = term.canvas.width;
-    let h = term.canvas.height;
-    let mut grid: Vec<Vec<(char, Option<Color>)>> = vec![vec![(' ', None); w]; h];
-    for ch in term.get_characters() {
-        if !ch.is_visible {
-            continue;
-        }
-        let x = ch.current_coord.column;
-        let y = ch.current_coord.row;
-        if x < 0 || y < 0 {
-            continue;
-        }
-        let (x, y) = (x as usize, y as usize);
-        if x >= w || y >= h {
-            continue;
-        }
-        let vis = &ch.animation.current_character_visual;
-        let fg = vis.colors.and_then(|p| p.fg).or_else(|| ch.colors.and_then(|p| p.fg));
-        grid[y][x] = (vis.symbol, fg);
-    }
-    let mut s = String::new();
-    for row in grid {
-        for (sym, fg) in row {
-            if let Some(c) = fg {
-                s.push_str(&sgr(c));
-                s.push(sym);
-                s.push_str("\x1b[0m");
-            } else {
-                s.push(sym);
-            }
-        }
-        s.push('\n');
-    }
-    s
-}
-
-#[allow(dead_code)]
-fn _keep_character_ty(_: &EffectCharacter) {}
